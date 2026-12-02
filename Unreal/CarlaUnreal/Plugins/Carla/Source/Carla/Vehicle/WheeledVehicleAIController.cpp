@@ -16,7 +16,19 @@
 #include "EngineUtils.h"
 #include "GameFramework/Pawn.h"
 #include "ChaosWheeledVehicleMovementComponent.h"
+#include "HAL/IConsoleManager.h"
 #include <util/ue-header-guard-end.h>
+
+static TAutoConsoleVariable<float> CVarSpeedLimitOffsetMph(
+    TEXT("carla.SpeedLimitOffsetMph"),
+    0.0f,
+    TEXT("Added to every road speed limit, in mph (the driver's limit and the traffic's target speed)."),
+    ECVF_Default);
+
+float AWheeledVehicleAIController::GetSpeedLimit() const
+{
+  return FMath::Max(SpeedLimit + CVarSpeedLimitOffsetMph.GetValueOnAnyThread() * 1.609344f, 0.0f);
+}
 
 // =============================================================================
 // -- Static local methods -----------------------------------------------------

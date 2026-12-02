@@ -11,6 +11,7 @@
 #include "InputCoreTypes.h"
 #include <util/ue-header-guard-end.h>
 
+#include "Carla/Game/ServerEvents.h"
 #include "Carla/Game/ServerRoutePlanner.h"
 
 class ACameraActor;
@@ -18,6 +19,7 @@ class ACarlaWheeledVehicle;
 class AActor;
 class APlayerController;
 class FServerDriveReport;
+class FServerPillars;
 class UCanvas;
 class UCarlaEpisode;
 class UMaterialInstanceDynamic;
@@ -54,8 +56,15 @@ class UProceduralMeshComponent;
 ///       "Collision with vehicle": 50,  report's event name
 ///       ...
 ///     },
-///     "waypoints": [[x, y, z], ...]
+///     "start": [x, y, z, yaw],       where the car starts (R puts it back)
+///     "waypoints": [[x, y, z], ...],
+///     "events": [...]                scripted events (FServerEvents)
 ///   }
+///
+/// Planning, events: L adds a red light at the light the click is before,
+/// H (Shift+H) a group of pedestrians crossing from the left (right), hidden
+/// by that A-pillar; right-click one to delete it. The file is reloaded when
+/// it changes on disk (to tune an event's numbers), restarting the mission.
 class FServerMission
 {
 public:
@@ -74,9 +83,16 @@ public:
   /// Back to the first waypoint, with no score.
   void Restart();
 
+  /// Where the mission starts: the car is put there when it spawns and on
+  /// R. Saved in the mission file; the first drive of a mission without one
+  /// sets it, and Shift+R moves it to where the car is. False when none yet.
+  bool GetStart(FTransform &OutStart) const;
+  void SetStart(const FTransform &Start, bool bAnnounce);
+
   /// Call once per tick: the planner's input and camera while planning,
   /// else the mission's progress and route.
-  void Tick(APlayerController &Controller, ACarlaWheeledVehicle &Car, FServerDriveReport &Report, float DeltaSeconds);
+  void Tick(APlayerController &Controller, ACarlaWheeledVehicle &Car, FServerDriveReport &Report,
+      const FServerPillars *Pillars, float DeltaSeconds);
 
   /// The mission's HUD line, its messages and the planner's markers, on the
   /// driver's view; Y is where the line goes.
@@ -100,7 +116,7 @@ private:
   TArray<int32> FindCarStarts(const FVector &Location, const FVector &Forward) const;
 
   // Driving
-  void TickDriving(ACarlaWheeledVehicle &Car, FServerDriveReport &Report);
+  void TickDriving(ACarlaWheeledVehicle &Car, FServerDriveReport &Report, const FServerPillars *Pillars, float DeltaSeconds);
   void ReachWaypoint(FServerDriveReport &Report);
   void UpdateSummary(FServerDriveReport &Report) const;
 
@@ -108,6 +124,7 @@ private:
   void TickPlanner(APlayerController &Controller, float DeltaSeconds);
   bool MouseOnRoad(APlayerController &Controller, FVector &OutLocation) const;
   int32 PickWaypoint(APlayerController &Controller) const;
+  int32 PickEvent(APlayerController &Controller) const;
   void UpdatePlannerCamera();
   void UpdatePlanLegs();
 
@@ -122,12 +139,17 @@ private:
   UCarlaEpisode &Episode;
   FString Path;
   FString MapName;
+  FDateTime FileStamp;
+  double NextReloadCheck = 0.0;
 
   // The mission
   TArray<FVector> Waypoints; // cm
   float Radius = 600.0f;     // cm
   int32 PointsPerWaypoint = 100;
   TArray<TPair<FString, int32>> Penalties;
+  TUniquePtr<FServerEvents> Events;
+  bool bHasStart = false;
+  FTransform StartPose;
 
   // Progress
   int32 Target = 0;

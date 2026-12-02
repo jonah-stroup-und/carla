@@ -11,6 +11,7 @@
 #include "Carla/Game/CarlaGameModeBase.h"
 #include "Carla/Game/CarlaStatics.h"
 #include "Carla/Game/ServerDriveReport.h"
+#include "Carla/Game/ServerPillars.h"
 #include "Carla/Vehicle/CarlaWheeledVehicle.h"
 
 #include <util/disable-ue4-macros.h>
@@ -83,6 +84,8 @@ namespace
   /// Clicks within this many pixels of a waypoint pick it.
   constexpr float MissionPickPixels = 20.0f;
   constexpr double MissionClearConfirmSeconds = 3.0;
+  /// The mission file is checked for changes this often (s).
+  constexpr double MissionReloadInterval = 1.0;
 
   enum EMissionSection : int32 { MissionLines = 0, MissionRing = 1, MissionArrow = 2 };
 
@@ -226,11 +229,13 @@ FServerMission::FServerMission(UCarlaEpisode &InEpisode)
     Path = Folder / MapName + TEXT(".json");
   }
   Path = FPaths::ConvertRelativePathToFull(Path);
+  Events = MakeUnique<FServerEvents>(Episode);
   Load();
 }
 
 FServerMission::~FServerMission()
 {
+  Events.Reset(); // the lights back to their cycles, the pedestrians gone
   if (RouteActor.IsValid())
   {
     RouteActor->Destroy();
@@ -243,6 +248,9 @@ FServerMission::~FServerMission()
 
 void FServerMission::Load()
 {
+  FileStamp = IFileManager::Get().GetTimeStamp(*Path);
+  Waypoints.Reset();
+  bHasStart = false;
   FString Text;
   if (!FFileHelper::LoadFileToString(Text, *Path))
   {
@@ -288,6 +296,13 @@ void FServerMission::Load()
       }
     }
   }
+  const TArray<TSharedPtr<FJsonValue>> *StartArray = nullptr;
+  if (Root->TryGetArrayField(TEXT("start"), StartArray) && StartArray != nullptr && StartArray->Num() >= 4)
+  {
+    const FVector Location((*StartArray)[0]->AsNumber(), (*StartArray)[1]->AsNumber(), (*StartArray)[2]->AsNumber());
+    StartPose = FTransform(FRotator(0.0f, (*StartArray)[3]->AsNumber(), 0.0f), Location * 100.0);
+    bHasStart = true;
+  }
   const TArray<TSharedPtr<FJsonValue>> *List = nullptr;
   if (Root->TryGetArrayField(TEXT("waypoints"), List) && List != nullptr)
   {
@@ -304,13 +319,14 @@ void FServerMission::Load()
       Waypoints.Add(FVector(X, Y, Z) * 100.0);
     }
   }
+  Events->Load(Root);
   FString FileMap;
   if (Root->TryGetStringField(TEXT("map"), FileMap) && !FileMap.IsEmpty() && FileMap != MapName)
   {
     UE_LOG(LogCarlaServerMission, Warning, TEXT("Mission: %s was planned on %s, this is %s"), *Path, *FileMap, *MapName);
   }
-  UE_LOG(LogCarlaServerMission, Log, TEXT("Mission: %d waypoints from %s (radius %.1f m, %d points each)"),
-      Waypoints.Num(), *Path, Radius / 100.0f, PointsPerWaypoint);
+  UE_LOG(LogCarlaServerMission, Log, TEXT("Mission: %d waypoints and %d events from %s (radius %.1f m, %d points each)"),
+      Waypoints.Num(), Events->Num(), *Path, Radius / 100.0f, PointsPerWaypoint);
 }
 
 void FServerMission::Save() const
@@ -325,19 +341,30 @@ void FServerMission::Save() const
     Out += FString::Printf(TEXT("    \"%s\": %d%s\n"), *Penalties[Index].Key.ReplaceCharWithEscapedChar(),
         Penalties[Index].Value, Index + 1 < Penalties.Num() ? TEXT(",") : TEXT(""));
   }
-  Out += TEXT("  },\n  \"waypoints\": [\n");
+  Out += TEXT("  },\n");
+  if (bHasStart)
+  {
+    const FVector Meters = StartPose.GetLocation() / 100.0;
+    Out += FString::Printf(TEXT("  \"start\": [%.2f, %.2f, %.2f, %.1f],\n"), Meters.X, Meters.Y, Meters.Z,
+        StartPose.Rotator().Yaw);
+  }
+  Out += TEXT("  \"waypoints\": [\n");
   for (int32 Index = 0; Index < Waypoints.Num(); ++Index)
   {
     const FVector Meters = Waypoints[Index] / 100.0;
     Out += FString::Printf(TEXT("    [%.2f, %.2f, %.2f]%s\n"), Meters.X, Meters.Y, Meters.Z,
         Index + 1 < Waypoints.Num() ? TEXT(",") : TEXT(""));
   }
-  Out += TEXT("  ]\n}\n");
+  Out += TEXT("  ],\n");
+  Out += Events->ToJson();
+  Out += TEXT("\n}\n");
   IFileManager::Get().MakeDirectory(*FPaths::GetPath(Path), true);
   if (!FFileHelper::SaveStringToFile(Out, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
   {
     UE_LOG(LogCarlaServerMission, Warning, TEXT("Mission: cannot save %s"), *Path);
   }
+  // Our own save is not a change to reload.
+  const_cast<FServerMission *>(this)->FileStamp = IFileManager::Get().GetTimeStamp(*Path);
 }
 
 // =============================================================================
@@ -481,15 +508,51 @@ void FServerMission::Restart()
   bComplete = false;
   bNoRoute = false;
   NextRouteTime = 0.0;
+  Events->Reset();
 }
 
-void FServerMission::Tick(APlayerController &Controller, ACarlaWheeledVehicle &Car, FServerDriveReport &Report, float DeltaSeconds)
+bool FServerMission::GetStart(FTransform &OutStart) const
+{
+  OutStart = StartPose;
+  return bHasStart;
+}
+
+void FServerMission::SetStart(const FTransform &Start, bool bAnnounce)
+{
+  StartPose = FTransform(FRotator(0.0f, Start.Rotator().Yaw, 0.0f), Start.GetLocation());
+  bHasStart = true;
+  Save();
+  UE_LOG(LogCarlaServerMission, Log, TEXT("Mission: start set at (%.1f, %.1f), heading %.0f"),
+      StartPose.GetLocation().X / 100.0f, StartPose.GetLocation().Y / 100.0f, StartPose.Rotator().Yaw);
+  if (bAnnounce)
+  {
+    Popup(TEXT("Mission start set here"), FColor::Green, 2.0);
+  }
+}
+
+void FServerMission::Tick(APlayerController &Controller, ACarlaWheeledVehicle &Car, FServerDriveReport &Report,
+    const FServerPillars *Pillars, float DeltaSeconds)
 {
   if (&Report != LastReport)
   {
     // A new drive (the car was respawned): count its violations from now.
     LastReport = &Report;
     ReportCursor = Report.GetEventCount();
+    Events->Reset();
+  }
+  // The file edited by hand (an event's numbers, say): reload and restart.
+  const double Wall = FPlatformTime::Seconds();
+  if (Wall >= NextReloadCheck)
+  {
+    NextReloadCheck = Wall + MissionReloadInterval;
+    if (IFileManager::Get().GetTimeStamp(*Path) != FileStamp)
+    {
+      Load();
+      Restart();
+      bPlanDirty = true;
+      Selected = INDEX_NONE;
+      Popup(TEXT("Mission file changed: reloaded"), FColor::Green, 2.5);
+    }
   }
   if (bPlanning)
   {
@@ -498,12 +561,20 @@ void FServerMission::Tick(APlayerController &Controller, ACarlaWheeledVehicle &C
   }
   else
   {
-    TickDriving(Car, Report);
+    TickDriving(Car, Report, Pillars, DeltaSeconds);
   }
 }
 
-void FServerMission::TickDriving(ACarlaWheeledVehicle &Car, FServerDriveReport &Report)
+void FServerMission::TickDriving(ACarlaWheeledVehicle &Car, FServerDriveReport &Report, const FServerPillars *Pillars, float DeltaSeconds)
 {
+  if (!bHasStart && (Waypoints.Num() > 0 || Events->Num() > 0))
+  {
+    SetStart(Car.GetActorTransform(), false); // the first drive of this mission starts it here
+  }
+  if (Events->Num() > 0 && EnsureGraph())
+  {
+    Events->Tick(Car, Report, Pillars, Graph, DeltaSeconds);
+  }
   if (Waypoints.Num() == 0 || bComplete)
   {
     HideRoute();
@@ -790,6 +861,33 @@ int32 FServerMission::PickWaypoint(APlayerController &Controller) const
   return Best;
 }
 
+int32 FServerMission::PickEvent(APlayerController &Controller) const
+{
+  float MouseX = 0.0f;
+  float MouseY = 0.0f;
+  if (!Controller.GetMousePosition(MouseX, MouseY))
+  {
+    return INDEX_NONE;
+  }
+  int32 Best = INDEX_NONE;
+  float BestDistance = MissionPickPixels;
+  for (int32 Index = 0; Index < Events->Num(); ++Index)
+  {
+    FVector2D Screen;
+    if (!Controller.ProjectWorldLocationToScreen(Events->Get(Index).Location, Screen, false))
+    {
+      continue;
+    }
+    const float Distance = FVector2D::Distance(Screen, FVector2D(MouseX, MouseY));
+    if (Distance <= BestDistance)
+    {
+      BestDistance = Distance;
+      Best = Index;
+    }
+  }
+  return Best;
+}
+
 void FServerMission::TickPlanner(APlayerController &Controller, float DeltaSeconds)
 {
   const double Now = FPlatformTime::Seconds();
@@ -868,11 +966,42 @@ void FServerMission::TickPlanner(APlayerController &Controller, float DeltaSecon
   };
   if (Pressed(Controller, EKeys::RightMouseButton))
   {
-    const int32 Pick = PickWaypoint(Controller);
-    if (Pick != INDEX_NONE)
+    const int32 Event = PickEvent(Controller);
+    const int32 Pick = Event == INDEX_NONE ? PickWaypoint(Controller) : INDEX_NONE;
+    if (Event != INDEX_NONE)
+    {
+      Events->Remove(Event);
+      Save();
+      Popup(TEXT("Event deleted"), FColor::Orange, 1.5);
+    }
+    else if (Pick != INDEX_NONE)
     {
       Remove(Pick);
       Selected = INDEX_NONE;
+    }
+  }
+  // Events: L a red light, H (Shift+H) pedestrians from the left (right).
+  const bool bLight = Pressed(Controller, EKeys::L);
+  const bool bWalkers = Pressed(Controller, EKeys::H);
+  if (bLight || bWalkers)
+  {
+    FVector Location;
+    FString Reason;
+    const int32 Side = bFast ? FServerPillars::Right : FServerPillars::Left;
+    if (!EnsureGraph() || !MouseOnRoad(Controller, Location))
+    {
+      Popup(TEXT("Point at a road"), FColor::Orange, 1.5);
+    }
+    else if (Events->Add(bLight ? FServerEvents::EType::RedLight : FServerEvents::EType::PillarPedestrians, Location, Side, Graph, Reason))
+    {
+      Save();
+      Popup(bLight ? TEXT("Red light event added") :
+          (Side == FServerPillars::Right ? TEXT("Pedestrians from the right added") : TEXT("Pedestrians from the left added")),
+          FColor::Green, 2.0);
+    }
+    else
+    {
+      Popup(Reason, FColor::Orange, 2.5);
     }
   }
   if (Pressed(Controller, EKeys::BackSpace) && Waypoints.Num() > 0)
@@ -1097,8 +1226,8 @@ void FServerMission::Draw(UCanvas &Canvas, float ViewWidth, float Y)
   FColor LineColor = FColor::White;
   if (bPlanning)
   {
-    Line = FString::Printf(TEXT("MISSION PLANNER  %s, %d waypoints    drive [M]"),
-        *FPaths::GetBaseFilename(Path), Waypoints.Num());
+    Line = FString::Printf(TEXT("MISSION PLANNER  %s, %d waypoints, %s    drive [M]"),
+        *FPaths::GetBaseFilename(Path), Waypoints.Num(), *Events->Describe());
     LineColor = FColor::Green;
   }
   else if (Waypoints.Num() == 0)
@@ -1125,9 +1254,12 @@ void FServerMission::Draw(UCanvas &Canvas, float ViewWidth, float Y)
   if (bPlanning)
   {
     const FString Help = TEXT("click a road: add    drag: move    right-click: delete    , . : reorder selected    "
-        "Backspace: delete selected    Delete twice: clear    wheel or + -: zoom    WASD: pan (Shift: fast)");
+        "Backspace: delete selected    Delete twice: clear    wheel or + -: zoom    WASD: pan (Shift: fast)\n"
+        "events at the cursor:  L: red light    H: pedestrians from the left, Shift+H: from the right (hidden by that A-pillar)    right-click: delete");
     Canvas.SetDrawColor(FColor::White);
     Canvas.DrawText(Font, Help, 24.0f, Y + TextHeight * Scale + 4.0f, 1.1f, 1.1f);
+
+    Events->DrawPlanner(Canvas, Graph.IsEmpty() ? nullptr : &Graph);
 
     // The car, and an arrow the way it faces.
     const FVector CarScreen = Canvas.Project(CarLocation);

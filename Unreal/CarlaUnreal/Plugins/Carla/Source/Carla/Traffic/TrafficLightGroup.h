@@ -45,6 +45,10 @@ public:
   UFUNCTION(Category = "Traffic Group", BlueprintCallable)
   void AddController(UTrafficLightController* Controller);
 
+  /// Makes Controller (one of the group's) the current one and starts its
+  /// cycle: its lights go green, and the group cycles on from it.
+  void StartController(UTrafficLightController* Controller);
+
 protected:
   // Called every frame
   virtual void Tick(float DeltaTime) override;

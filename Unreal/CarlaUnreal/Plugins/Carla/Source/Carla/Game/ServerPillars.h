@@ -80,6 +80,11 @@ public:
   /// How bright the side's light is now, 0 to 1 (0 in Off mode).
   float GetIndicator(int32 Side) const;
 
+  /// Whether the side's pillar would hide, from the driver's eye now, a
+  /// pedestrian whose chest is at Chest (world, cm) and Radius wide: its
+  /// centre and both edges. False when the vehicle has no such pillar.
+  bool Hides(int32 Side, const FVector &Chest, float Radius) const;
+
 private:
 
   class FImpl;

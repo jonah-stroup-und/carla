@@ -248,6 +248,20 @@ public:
     return Reports;
   }
 
+  bool Hides(int32 Side, const FVector &Chest, float Radius) const
+  {
+    const ACarlaWheeledVehicle *Car = Vehicle.Get();
+    if (Car == nullptr || Side < 0 || Side > 1 || !Pillars[Side].bValid)
+    {
+      return false;
+    }
+    const FTransform Frame = Car->GetActorTransform();
+    const FVector EyeWorld = Frame.TransformPosition(Eye);
+    const FVector Across = FVector::CrossProduct((Chest - EyeWorld).GetSafeNormal(), FVector::UpVector).GetSafeNormal();
+    return Covers(Pillars[Side], Frame, Chest) && Covers(Pillars[Side], Frame, Chest + Across * Radius) &&
+        Covers(Pillars[Side], Frame, Chest - Across * Radius);
+  }
+
 private:
 
   /// Whether the pillar covers the point (world space), seen from the eye.
@@ -471,4 +485,9 @@ TArray<FServerPillars::FHidden> FServerPillars::Tick(float DeltaSeconds)
 float FServerPillars::GetIndicator(int32 Side) const
 {
   return Impl->GetIndicator(Side);
+}
+
+bool FServerPillars::Hides(int32 Side, const FVector &Chest, float Radius) const
+{
+  return Impl->Hides(Side, Chest, Radius);
 }

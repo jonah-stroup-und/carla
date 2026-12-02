@@ -38,6 +38,9 @@
 #include "CanvasItem.h"
 #include "TextureResource.h"
 #include "Engine/Font.h"
+#include "EngineFontServices.h"
+#include "Fonts/FontMeasure.h"
+#include "UObject/StrongObjectPtr.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
 #include "GameMapsSettings.h"
@@ -287,6 +290,7 @@ public:
       }
       AttachCamera();
       Report = std::make_unique<FServerDriveReport>(Episode, *Vehicle, BlueprintId);
+      bPlacedAtStart = false;
       Mirrors = MakeUnique<FServerMirrors>(*Vehicle, BlueprintId);
       SwapMesh(Mirrors->GetMesh());
       BlindSpot = MakeUnique<FServerBlindSpot>(*Vehicle, BoundsOrigin, BoundsExtent, GetEyeLocation().X, Settings.BlindSpot);
@@ -313,9 +317,31 @@ public:
       Mission->SetPlanning(!Mission->IsPlanning(), *Controller, *Vehicle);
     }
     const bool bPlanning = Mission->IsPlanning();
+    // A new car starts at the mission's start (the same place every launch).
+    if (!bPlacedAtStart)
+    {
+      bPlacedAtStart = true;
+      FTransform Start;
+      if (Mission->GetStart(Start))
+      {
+        PlaceCar(*Vehicle, Start);
+      }
+    }
+    // R: the mission from the top, the car back at its start; Shift+R: the
+    // start is here from now on.
     if ((Pressed(*Controller, EKeys::R, bRestartKeyDown) | Wheel->WasPressed(EServerWheelAction::Restart)) && !bPlanning)
     {
+      FTransform Start;
+      if (Controller->IsInputKeyDown(EKeys::LeftShift) || Controller->IsInputKeyDown(EKeys::RightShift))
+      {
+        Mission->SetStart(Vehicle->GetActorTransform(), true);
+      }
+      else if (Mission->GetStart(Start))
+      {
+        PlaceCar(*Vehicle, Start);
+      }
       Mission->Restart();
+      Report->AddInfo(TEXT("Mission restarted"), FString(), nullptr);
     }
     if (CheckQuit(*Controller))
     {
@@ -371,7 +397,7 @@ public:
     {
       ForceFeedback->Tick(DeltaSeconds, Vehicle->GetVehicleForwardSpeed() * 0.01f, !bPlanning);
     }
-    Mission->Tick(*Controller, *Vehicle, *Report, DeltaSeconds);
+    Mission->Tick(*Controller, *Vehicle, *Report, Pillars.Get(), DeltaSeconds);
     // The mirrors are aimed from the driver's eye, and only render while
     // the driver can see them.
     Mirrors->Tick(Vehicle->GetActorTransform().TransformPosition(GetMirrorEyeLocation()),
@@ -1103,6 +1129,26 @@ private:
     }
   }
 
+  /// Puts the car at Pose, at rest, in drive.
+  void PlaceCar(ACarlaWheeledVehicle &Car, const FTransform &Pose)
+  {
+    const FRotator Yaw(0.0f, Pose.Rotator().Yaw, 0.0f);
+    const FVector From = Car.GetActorLocation();
+    // As set_transform does: TeleportPhysics (ResetPhysics leaves the Chaos
+    // body where it was, which puts the car back next step).
+    const bool bMoved = Car.SetActorTransform(FTransform(Yaw, Pose.GetLocation() + FVector(0.0f, 0.0f, 30.0f)), false, nullptr, ETeleportType::TeleportPhysics);
+    UE_LOG(LogCarlaServerPlayer, Log, TEXT("Server player: car moved to the mission start (%.1f, %.1f) from (%.1f, %.1f)%s"),
+        Car.GetActorLocation().X / 100.0f, Car.GetActorLocation().Y / 100.0f, From.X / 100.0f, From.Y / 100.0f,
+        bMoved ? TEXT("") : TEXT(" (refused)"));
+    if (UPrimitiveComponent *Root = Cast<UPrimitiveComponent>(Car.GetRootComponent()))
+    {
+      Root->SetPhysicsLinearVelocity(FVector::ZeroVector);
+      Root->SetPhysicsAngularVelocityInDegrees(FVector::ZeroVector);
+    }
+    bReverse = false;
+    Steer = 0.0f;
+  }
+
   void ResetUpright(ACarlaWheeledVehicle &Car)
   {
     const FRotator Yaw(0.0f, Car.GetActorRotation().Yaw, 0.0f);
@@ -1159,39 +1205,70 @@ private:
     PillarHud[1] = CameraMode != ECameraMode::Interior && Pillars ? Pillars->GetIndicator(FServerPillars::Right) : 0.0f;
   }
 
+  /// Crisp HUD text: Roboto rasterised by Slate at the size it is drawn, not
+  /// a small bitmap font stretched (which blurs). Sizes are line heights in
+  /// pixels.
+  static FSlateFontInfo HudFontInfo(float Points)
+  {
+    static TStrongObjectPtr<UFont> Roboto;
+    if (!Roboto.IsValid())
+    {
+      UFont *Font = LoadObject<UFont>(nullptr, TEXT("/Engine/EngineFonts/Roboto.Roboto"));
+      Roboto.Reset(Font != nullptr ? Font : GEngine->GetLargeFont());
+    }
+    return FSlateFontInfo(Roboto.Get(), Points, TEXT("Bold"));
+  }
+
+  /// The point size that gives this line height, and the text's size at it.
+  static FVector2D HudTextSize(const FString &Text, float LineHeight, float *OutPoints = nullptr)
+  {
+    constexpr float ReferencePoints = 48.0f;
+    const TSharedPtr<FSlateFontMeasure> Measure = FEngineFontServices::Get().GetFontMeasure();
+    const FSlateFontInfo Reference = HudFontInfo(ReferencePoints);
+    const float ReferenceLine = FMath::Max<float>(Measure->GetMaxCharacterHeight(Reference), 1.0f);
+    const float Scale = LineHeight / ReferenceLine;
+    if (OutPoints != nullptr)
+    {
+      *OutPoints = ReferencePoints * Scale;
+    }
+    return Measure->Measure(Text, Reference) * Scale;
+  }
+
+  static FVector2D DrawHudText(UCanvas &Canvas, const FString &Text, float X, float Y, float LineHeight, const FLinearColor &Color)
+  {
+    float Points = 0.0f;
+    const FVector2D Size = HudTextSize(Text, LineHeight, &Points);
+    FCanvasTextItem Item(FVector2D(X, Y), FText::FromString(Text), HudFontInfo(Points), Color);
+    Canvas.DrawItem(Item);
+    return Size;
+  }
+
   /// Bottom centre of the driver's screen: the speed in mph (red above the
   /// limit) and, beside it, a US-style speed-limit sign.
   void DrawSpeedometer(UCanvas &Canvas, float ViewWidth)
   {
-    UFont *Font = GEngine->GetLargeFont();
     const bool bOver = HudLimitMph > 0.0f && HudSpeedMph > HudLimitMph + SpeedometerOverMph;
     const float Height = Canvas.ClipY;
     const float CentreX = ViewWidth * 0.5f;
+    const FLinearColor SpeedColor = bOver ? FLinearColor(FColor(255, 60, 40)) : FLinearColor::White;
 
-    const FString Speed = FString::Printf(TEXT("%.0f"), HudSpeedMph);
-    float Width = 0.0f;
-    float LineHeight = 0.0f;
-    Canvas.StrLen(Font, Speed, Width, LineHeight);
     // Digits about 7% of the screen's height.
-    const float SpeedScale = Height * 0.07f / FMath::Max(LineHeight, 1.0f);
+    const float LineHeight = Height * 0.07f;
+    const FString Speed = FString::Printf(TEXT("%.0f"), HudSpeedMph);
     const float SpeedY = Height * 0.80f;
-    Canvas.SetDrawColor(bOver ? FColor(255, 60, 40) : FColor::White);
-    Canvas.DrawText(Font, Speed, CentreX - Width * SpeedScale * 0.5f, SpeedY, SpeedScale, SpeedScale);
-    const float UnitScale = SpeedScale * 0.35f;
-    float UnitWidth = 0.0f;
-    float UnitHeight = 0.0f;
-    Canvas.StrLen(Font, TEXT("MPH"), UnitWidth, UnitHeight);
-    Canvas.DrawText(Font, TEXT("MPH"), CentreX - UnitWidth * UnitScale * 0.5f, SpeedY + LineHeight * SpeedScale * 0.92f, UnitScale, UnitScale);
+    const float Width = HudTextSize(Speed, LineHeight).X;
+    DrawHudText(Canvas, Speed, CentreX - Width * 0.5f, SpeedY, LineHeight, SpeedColor);
+    const float UnitLine = LineHeight * 0.35f;
+    const float UnitWidth = HudTextSize(TEXT("MPH"), UnitLine).X;
+    DrawHudText(Canvas, TEXT("MPH"), CentreX - UnitWidth * 0.5f, SpeedY + LineHeight * 0.92f, UnitLine, SpeedColor);
 
     // Turn-signal arrows either side of the digits, spaced for three of
     // them so they do not move with the speed: dim, bright green when lit.
-    float WideWidth = 0.0f;
-    float WideHeight = 0.0f;
-    Canvas.StrLen(Font, TEXT("188"), WideWidth, WideHeight);
+    const float WideWidth = HudTextSize(TEXT("188"), LineHeight).X;
     const float ArrowHeight = Height * 0.045f;
     const float ArrowLength = ArrowHeight * 1.1f;
-    const float ArrowGap = WideWidth * SpeedScale * 0.5f + Height * 0.02f;
-    const float ArrowY = SpeedY + LineHeight * SpeedScale * 0.5f;
+    const float ArrowGap = WideWidth * 0.5f + Height * 0.02f;
+    const float ArrowY = SpeedY + LineHeight * 0.5f;
     const auto DrawArrow = [&](bool bPointsLeft, bool bLit) {
       const float Direction = bPointsLeft ? -1.0f : 1.0f;
       const float Base = CentreX + Direction * ArrowGap;  // the tail's end
@@ -1220,36 +1297,28 @@ private:
     const float SignWidth = Height * 0.075f;
     const float SignHeight = SignWidth * 1.25f;
     const float SignX = CentreX + ArrowGap + ArrowLength + Height * 0.03f;
-    const float SignY = SpeedY + LineHeight * SpeedScale * 0.5f - SignHeight * 0.5f;
+    const float SignY = SpeedY + LineHeight * 0.5f - SignHeight * 0.5f;
     const float Border = SignWidth * 0.06f;
     FCanvasTileItem Outer(FVector2D(SignX, SignY), GWhiteTexture, FVector2D(SignWidth, SignHeight), FLinearColor::Black);
     Canvas.DrawItem(Outer);
     FCanvasTileItem Inner(FVector2D(SignX + Border, SignY + Border), GWhiteTexture,
         FVector2D(SignWidth - 2.0f * Border, SignHeight - 2.0f * Border), FLinearColor::White);
     Canvas.DrawItem(Inner);
-    Canvas.SetDrawColor(FColor::Black);
-    const auto Centred = [&](const FString &Text, float Y, float Scale) {
-      float TextWidth = 0.0f;
-      float TextHeight = 0.0f;
-      Canvas.StrLen(Font, Text, TextWidth, TextHeight);
-      Canvas.DrawText(Font, Text, SignX + (SignWidth - TextWidth * Scale) * 0.5f, Y, Scale, Scale);
-      return TextHeight * Scale;
+    const auto Centred = [&](const FString &Text, float Y, float Line) {
+      const float TextWidth = HudTextSize(Text, Line).X;
+      DrawHudText(Canvas, Text, SignX + (SignWidth - TextWidth) * 0.5f, Y, Line, FLinearColor::Black);
+      return Line;
     };
     // The words span 70% of the plate; the number fills what is left below.
-    float WordWidth = 0.0f;
-    float WordHeight = 0.0f;
-    Canvas.StrLen(Font, TEXT("SPEED"), WordWidth, WordHeight);
-    const float WordScale = SignWidth * 0.7f / FMath::Max(WordWidth, 1.0f);
+    // (Text width grows in proportion to its line height.)
+    const float WordLine = SignWidth * 0.7f / FMath::Max(HudTextSize(TEXT("SPEED"), 1.0f).X, 0.001f);
     float Y = SignY + Border * 2.0f;
-    Y += Centred(TEXT("SPEED"), Y, WordScale) * 0.95f;
-    Y += Centred(TEXT("LIMIT"), Y, WordScale);
+    Y += Centred(TEXT("SPEED"), Y, WordLine) * 0.95f;
+    Y += Centred(TEXT("LIMIT"), Y, WordLine);
     const FString Number = FString::Printf(TEXT("%.0f"), HudLimitMph);
-    float NumberWidth = 0.0f;
-    float NumberHeight = 0.0f;
-    Canvas.StrLen(Font, Number, NumberWidth, NumberHeight);
     const float Room = SignY + SignHeight - Border * 2.0f - Y;
-    const float NumberScale = FMath::Min(Room / FMath::Max(NumberHeight, 1.0f), SignWidth * 0.8f / FMath::Max(NumberWidth, 1.0f));
-    Centred(Number, Y + (Room - NumberHeight * NumberScale) * 0.5f, NumberScale);
+    const float NumberLine = FMath::Min(Room, SignWidth * 0.8f / FMath::Max(HudTextSize(Number, 1.0f).X, 0.001f));
+    Centred(Number, Y + (Room - NumberLine) * 0.5f, NumberLine);
   }
 
   /// Top-right frame counter: rendered frames per second, averaged over
@@ -1417,6 +1486,7 @@ private:
   FString BlueprintId;
   std::unique_ptr<FServerDriveReport> Report;
   TUniquePtr<FServerMission> Mission;
+  bool bPlacedAtStart = false;
   bool bMissionKeyDown = false;
   bool bRestartKeyDown = false;
   TUniquePtr<FServerMirrors> Mirrors;

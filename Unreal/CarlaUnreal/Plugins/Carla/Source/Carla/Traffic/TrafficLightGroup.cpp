@@ -96,6 +96,16 @@ int ATrafficLightGroup::GetJunctionId() const
   return JunctionId;
 }
 
+void ATrafficLightGroup::StartController(UTrafficLightController* Controller)
+{
+  const int32 Index = Controllers.IndexOfByKey(Controller);
+  if (Index != INDEX_NONE)
+  {
+    CurrentController = Index;
+    Controller->StartCycle();
+  }
+}
+
 void ATrafficLightGroup::AddController(UTrafficLightController* Controller)
 {
   Controllers.Add(Controller);

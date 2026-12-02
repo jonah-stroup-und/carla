@@ -164,12 +164,11 @@ private:
 
 public:
 
-  /// Get current speed limit in km/h.
+  /// Get current speed limit in km/h: the road's, raised by
+  /// carla.SpeedLimitOffsetMph (set in DefaultEngine.ini), which the driver's
+  /// limit and the traffic's target speed both read.
   UFUNCTION(Category = "Wheeled Vehicle Controller", BlueprintCallable)
-  float GetSpeedLimit() const
-  {
-    return SpeedLimit;
-  }
+  float GetSpeedLimit() const;
 
   /// Set vehicle's speed limit in km/h.
   UFUNCTION(Category = "Wheeled Vehicle Controller", BlueprintCallable)
