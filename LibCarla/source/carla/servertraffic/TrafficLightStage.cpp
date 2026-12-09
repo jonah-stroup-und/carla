@@ -1,4 +1,5 @@
 
+#include <algorithm>
 #include "carla/servertraffic/Constants.h"
 #include "carla/servertraffic/LocalizationUtils.h"
 
@@ -186,6 +187,22 @@ void TrafficLightStage::Reset() {
   entering_vehicles_map.clear();
   vehicle_last_junction.clear();
   vehicle_stop_time.clear();
+}
+
+std::string TrafficLightStage::DescribeJunctionQueue(const ActorId actor_id) const {
+  const auto junction = vehicle_last_junction.find(actor_id);
+  if (junction == vehicle_last_junction.end()) {
+    return std::string();
+  }
+  const auto queue = entering_vehicles_map.find(junction->second);
+  if (queue == entering_vehicles_map.end() || queue->second.empty()) {
+    return std::string();
+  }
+  const auto place = std::find(queue->second.begin(), queue->second.end(), actor_id);
+  const bool stopped_yet = vehicle_stop_time.find(actor_id) != vehicle_stop_time.end();
+  return "junction " + std::to_string(junction->second) + " queue, place " +
+         std::to_string(place - queue->second.begin() + 1) + " of " + std::to_string(queue->second.size()) +
+         ", front " + std::to_string(queue->second.front()) + (stopped_yet ? "" : ", not stopped yet");
 }
 
 } // namespace servertraffic

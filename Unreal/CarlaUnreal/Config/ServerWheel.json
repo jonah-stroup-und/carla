@@ -1,6 +1,6 @@
 {
   "vendor": "0EB7",
-  "steer":    { "axis": "x", "invert": false, "deadzone": 0.0, "gamma": 2.0, "gain": 1.0 },
+  "steer":    { "axis": "x", "invert": false, "deadzone": 0.0, "gamma": 2.0, "gain": 1.2 },
   "throttle": { "axis": "z", "invert": true, "deadzone": 0.02, "gamma": 0.7 },
   "brake":    { "axis": "r", "invert": true, "deadzone": 0.02, "gamma": 0.7, "gain": 1.5 },
   "buttons": {
@@ -15,5 +15,5 @@
     "mission":      [],
     "restart":      []
   },
-  "force_feedback": { "enabled": true, "strength": 0.3, "centering": 1.0, "damping": 1.0, "collisions": 2.0 }
+  "force_feedback": { "enabled": true, "strength": 0.3, "centering": 1.0, "damping": 1.0, "collisions": 2.0, "rumble_strips": 5.0 }
 }

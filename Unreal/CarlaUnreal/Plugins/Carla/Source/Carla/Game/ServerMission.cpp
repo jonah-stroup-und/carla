@@ -70,13 +70,14 @@ namespace
   constexpr float MissionLineLift = 12.0f;
   /// The waypoint's ring width (cm), and the arrow floating over it, tip
   /// down: the tip's height above the road, the head's length and radius,
-  /// the shaft's length and radius (cm).
+  /// the shaft's length and radius (cm). Small enough (top about 3.4 m up)
+  /// not to hide the traffic lights of a junction it stands in.
   constexpr float MissionRingWidth = 40.0f;
   constexpr float MissionArrowTip = 120.0f;
-  constexpr float MissionArrowHead = 160.0f;
-  constexpr float MissionArrowHeadRadius = 110.0f;
-  constexpr float MissionArrowShaft = 200.0f;
-  constexpr float MissionArrowShaftRadius = 40.0f;
+  constexpr float MissionArrowHead = 96.0f;
+  constexpr float MissionArrowHeadRadius = 66.0f;
+  constexpr float MissionArrowShaft = 120.0f;
+  constexpr float MissionArrowShaftRadius = 24.0f;
   /// The planner camera's height range (cm) and pan speed (heights per second).
   constexpr float MissionMinHeight = 3000.0f;
   constexpr float MissionMaxHeight = 150000.0f;
@@ -198,8 +199,7 @@ namespace
 FServerMission::FServerMission(UCarlaEpisode &InEpisode)
   : Episode(InEpisode)
 {
-  // Points off per violation (speeding: per started 5 mph beyond 5 over);
-  // unsignalled lane changes are reported but not (yet) penalised.
+  // Points off per violation (speeding: per started 5 mph beyond 5 over).
   Penalties = {
     {TEXT("Collision with vehicle"), 50},
     {TEXT("Collision with pedestrian"), 100},
@@ -207,7 +207,8 @@ FServerMission::FServerMission(UCarlaEpisode &InEpisode)
     {TEXT("Ran red light"), 50},
     {TEXT("Crossed solid line"), 20},
     {TEXT("Speeding"), 10},
-    {TEXT("Lane change without signal"), 0},
+    {TEXT("Lane change without signal"), 5},
+    {TEXT("Lane change with wrong signal"), 5},
   };
 
   MapName = Episode.GetMapName();
@@ -229,6 +230,7 @@ FServerMission::FServerMission(UCarlaEpisode &InEpisode)
     Path = Folder / MapName + TEXT(".json");
   }
   Path = FPaths::ConvertRelativePathToFull(Path);
+  bActive = FParse::Param(FCommandLine::Get(), TEXT("server-mission-on"));
   Events = MakeUnique<FServerEvents>(Episode);
   Load();
 }
@@ -511,6 +513,15 @@ void FServerMission::Restart()
   Events->Reset();
 }
 
+void FServerMission::SetActive(bool bOn)
+{
+  bActive = bOn;
+  Restart();
+  HideRoute();
+  UE_LOG(LogCarlaServerMission, Log, TEXT("Mission: %s"), bOn ? TEXT("on") : TEXT("off (free drive)"));
+  Popup(bOn ? TEXT("Mission on") : TEXT("Free drive: mission off"), FColor::Green, 3.0);
+}
+
 bool FServerMission::GetStart(FTransform &OutStart) const
 {
   OutStart = StartPose;
@@ -559,10 +570,17 @@ void FServerMission::Tick(APlayerController &Controller, ACarlaWheeledVehicle &C
     ReportCursor = Report.GetEventCount(); // no penalties while planning
     TickPlanner(Controller, DeltaSeconds);
   }
-  else
+  else if (bActive)
   {
     TickDriving(Car, Report, Pillars, DeltaSeconds);
   }
+  else
+  {
+    ReportCursor = Report.GetEventCount(); // no penalties in free drive
+    HideRoute();
+  }
+  // Violations are tracked only from the mission's start to its end.
+  Report.SetScoring(bActive && !bPlanning && bStarted && !bComplete && Waypoints.Num() > 0);
 }
 
 void FServerMission::TickDriving(ACarlaWheeledVehicle &Car, FServerDriveReport &Report, const FServerPillars *Pillars, float DeltaSeconds)
@@ -618,8 +636,8 @@ void FServerMission::TickDriving(ACarlaWheeledVehicle &Car, FServerDriveReport &
       Label = FString::Printf(TEXT("Speeding, %.0f mph over"), FMath::Max(OverMph, 1.0f));
     }
     LegPenalty += Points;
+    // Scored, but not shown: the points on screen distracted drivers.
     LegViolations.Add(FString::Printf(TEXT("%s -%d"), *Label.ToLower(), Points));
-    Popup(FString::Printf(TEXT("-%d  %s"), Points, *Label), FColor(255, 80, 60), 2.5);
   }
   ReportCursor = Report.GetEventCount();
 
@@ -707,12 +725,14 @@ void FServerMission::ReachWaypoint(FServerDriveReport &Report)
     bComplete = true;
     Report.AddInfo(TEXT("Mission complete"), FString::Printf(TEXT("score %d of %d"), Score, Best), nullptr);
     UE_LOG(LogCarlaServerMission, Log, TEXT("Mission: complete, score %d of %d"), Score, Best);
+    // The score is shown only now, at the end: during the drive it
+    // distracted drivers.
     Popup(FString::Printf(TEXT("Mission complete!   Score %d / %d"), Score, Best), FColor::Green, 8.0);
     HideRoute();
   }
   else
   {
-    Popup(FString::Printf(TEXT("+%d   Waypoint %d of %d"), Points, Target, Waypoints.Num()), FColor::Green, 3.0);
+    Popup(FString::Printf(TEXT("Waypoint %d of %d"), Target, Waypoints.Num()), FColor::Green, 3.0);
   }
   UpdateSummary(Report);
 }
@@ -739,6 +759,30 @@ bool FServerMission::Pressed(const APlayerController &Controller, const FKey &Ke
 
 void FServerMission::SetPlanning(bool bPlan, APlayerController &Controller, const ACarlaWheeledVehicle &Car)
 {
+  SetPlanningAt(bPlan, Controller, Car.GetActorLocation(), Car.GetActorForwardVector());
+}
+
+void FServerMission::BeginObserving(APlayerController &Controller)
+{
+  FVector Centre = FVector::ZeroVector;
+  FTransform Start;
+  if (GetStart(Start))
+  {
+    Centre = Start.GetLocation();
+  }
+  SetPlanningAt(true, Controller, Centre, FVector::ForwardVector);
+}
+
+void FServerMission::TickObserver(APlayerController &Controller, float DeltaSeconds)
+{
+  if (bPlanning)
+  {
+    TickPlanner(Controller, DeltaSeconds);
+  }
+}
+
+void FServerMission::SetPlanningAt(bool bPlan, APlayerController &Controller, const FVector &Location, const FVector &Forward)
+{
   if (bPlan == bPlanning)
   {
     return;
@@ -747,8 +791,8 @@ void FServerMission::SetPlanning(bool bPlan, APlayerController &Controller, cons
   KeysDown.Reset();
   if (bPlanning)
   {
-    CarLocation = Car.GetActorLocation();
-    CarForward = Car.GetActorForwardVector();
+    CarLocation = Location;
+    CarForward = Forward;
     Focus = CarLocation;
     if (!PlannerCamera.IsValid() && Episode.GetWorld() != nullptr)
     {
@@ -1230,21 +1274,25 @@ void FServerMission::Draw(UCanvas &Canvas, float ViewWidth, float Y)
         *FPaths::GetBaseFilename(Path), Waypoints.Num(), *Events->Describe());
     LineColor = FColor::Green;
   }
+  else if (!bActive)
+  {
+    Line = TEXT("FREE DRIVE (mission off)    start the mission [N]    plan [M]");
+  }
   else if (Waypoints.Num() == 0)
   {
-    Line = TEXT("mission: none    plan [M]");
+    Line = TEXT("mission: none    free drive [N]    plan [M]");
   }
   else if (bComplete)
   {
-    Line = FString::Printf(TEXT("mission complete: score %d / %d    restart [R]    plan [M]"),
+    Line = FString::Printf(TEXT("mission complete: score %d / %d    restart [R]    free drive [N]    plan [M]"),
         Score, PointsPerWaypoint * Waypoints.Num());
     LineColor = FColor::Green;
   }
   else
   {
-    Line = FString::Printf(TEXT("mission: waypoint %d/%d    %.0f m%s    score %d%s    restart [R]    plan [M]"),
-        Target + 1, Waypoints.Num(), RouteLength / 100.0f, bNoRoute ? TEXT(" (no legal route)") : TEXT(""), Score,
-        LegPenalty > 0 ? *FString::Printf(TEXT(" (this waypoint -%d)"), LegPenalty) : TEXT(""));
+    // The score is kept (the drive report), not shown.
+    Line = FString::Printf(TEXT("mission: waypoint %d/%d    %.0f m%s    restart [R]    free drive [N]    plan [M]"),
+        Target + 1, Waypoints.Num(), RouteLength / 100.0f, bNoRoute ? TEXT(" (no legal route)") : TEXT(""));
     LineColor = FColor(120, 255, 140);
   }
   Canvas.SetDrawColor(LineColor);

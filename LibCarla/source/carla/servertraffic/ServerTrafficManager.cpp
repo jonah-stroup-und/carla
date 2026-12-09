@@ -179,5 +179,40 @@ namespace servertraffic {
     return registered_vehicles.GetIDList();
   }
 
+bool ServerTrafficManager::GetHazard(ActorId id, ActorId &hazard_id, bool &hazard_is_walker, float &margin,
+                                     bool &light_hazard) const {
+  for (size_t index = 0; index < vehicle_id_list.size(); ++index) {
+    if (vehicle_id_list[index] != id) {
+      continue;
+    }
+    if (index >= collision_frame.size() || index >= tl_frame.size()) {
+      return false;
+    }
+    const CollisionHazardData &collision = collision_frame[index];
+    hazard_id = collision.hazard ? collision.hazard_actor_id : 0u;
+    hazard_is_walker = hazard_id != 0u && simulation_state.ContainsActor(hazard_id) &&
+        simulation_state.GetType(hazard_id) == ActorType::Pedestrian;
+    margin = collision.available_distance_margin;
+    light_hazard = tl_frame[index];
+    return true;
+  }
+  return false;
+}
+
+std::string ServerTrafficManager::DescribeHold(ActorId id) const {
+  std::string text;
+  if (simulation_state.ContainsActor(id) && simulation_state.GetTLS(id).at_traffic_light) {
+    text = "at a traffic light";
+  }
+  const std::string queue = traffic_light_stage.DescribeJunctionQueue(id);
+  if (!queue.empty()) {
+    text += (text.empty() ? "" : "; ") + queue;
+  }
+  if (motion_plan_stage.IsBlockedAfterJunction(id)) {
+    text += (text.empty() ? "" : "; ") + std::string("no room after the junction");
+  }
+  return text;
+}
+
 } // namespace servertraffic
 } // namespace carla

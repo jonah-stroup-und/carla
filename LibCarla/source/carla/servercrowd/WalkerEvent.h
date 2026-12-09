@@ -15,6 +15,7 @@
 #pragma warning(disable:4583)
 #pragma warning(disable:4582)
 #include <variant>
+#include <vector>
 #pragma warning(pop)
 #else
 #include <variant>
@@ -45,11 +46,24 @@ namespace servercrowd {
         WalkerEventWait(double duration) : time(duration) {};
     };
 
+    /// a walker only starts across a road with lights when the traffic
+    /// alongside has at least this long left on green (s)
+    constexpr float MinCrossingSeconds = 5.0f;
+
+    /// how long a walker waits at a kerb (for the lights or for cars) before
+    /// it gives up and takes a new route (s); a new route that starts on the
+    /// crossing stops and checks again
+    constexpr double MaxCrossingWaitSeconds = 90.0;
+
+    /// a crossing shorter than this (m, about a lane) crosses no road: it
+    /// checks no lights
+    constexpr float MinRoadCrossing = 3.0f;
+
     /// event to pause and check for near vehicles
     struct WalkerEventStopAndCheck {
         double time;
         bool check_for_trafficlight;
-        ActorId traffic_light { 0u };
+        std::vector<ActorId> traffic_lights;
         WalkerEventStopAndCheck(double duration) : time(duration),
                                                    check_for_trafficlight(true)
                                                    {};

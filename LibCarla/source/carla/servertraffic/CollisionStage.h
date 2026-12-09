@@ -108,6 +108,13 @@ public:
 
   // Method to flush cache for current update cycle.
   void ClearCycleCache();
+
+private:
+  /// Server traffic: each vehicle's latest collision hazard (this cycle's
+  /// when already planned, else the last cycle's), to find gridlock loops:
+  /// the cycle's output is cleared each step, so vehicles later in the list
+  /// read as having none and no loop was ever found.
+  std::unordered_map<ActorId, ActorId> last_hazards;
 };
 
 } // namespace servertraffic

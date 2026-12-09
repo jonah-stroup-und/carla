@@ -100,6 +100,11 @@ public :
 
   cg::Vector3D GetDimensions(const ActorId actor_id) const;
 
+  /// Server traffic: every pedestrian, to look for them by distance (the
+  /// overlap grid files a walker under its nearest lane only, and inside a
+  /// junction a car's path often runs along another).
+  std::vector<ActorId> GetPedestrianIds() const;
+
   float GetMaxSteerAngle(const ActorId actor_id) const;
 
 };

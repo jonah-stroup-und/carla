@@ -33,7 +33,8 @@ class UProceduralMeshComponent;
 /// move the selected waypoint earlier or later, Backspace deletes it, Delete
 /// twice clears the mission. The mouse wheel or +/- zoom, WASD or the arrow
 /// keys pan (Shift: faster). The legal route through the waypoints is drawn
-/// as you go. The car is held still meanwhile. M again starts the mission.
+/// as you go. The car is held still meanwhile. M again goes back to driving
+/// (the mission from the top, if it is on: see free drive below).
 ///
 /// Driving: a green line on the road shows the best legal route to the next
 /// waypoint (following lane directions and the turns each junction allows,
@@ -43,6 +44,11 @@ class UProceduralMeshComponent;
 /// the previous one (never below zero), then the next waypoint lights up.
 /// R restarts the mission. Each waypoint and the final score go in the
 /// drive report.
+///
+/// Free drive: N turns the mission off (no route, no events, no score) and
+/// on again, from the top with the car back at the start, so a participant
+/// can get used to the car first. The game starts with it off, unless
+/// -server-mission-on is given.
 ///
 /// Missions are JSON files, saved on every edit: Missions/<map>.json in the
 /// project, or -server-mission=NAME (Missions/NAME.json) or =PATH. Locations
@@ -80,8 +86,20 @@ public:
   /// Enters or leaves the planner. Leaving it restarts the mission.
   void SetPlanning(bool bPlan, APlayerController &Controller, const ACarlaWheeledVehicle &Car);
 
+  /// -server-observe: the planner's map with no car, over the mission's
+  /// start, and its tick (pan and zoom; no driving).
+  void BeginObserving(APlayerController &Controller);
+  void TickObserver(APlayerController &Controller, float DeltaSeconds);
+  /// Where the planner's map looks (the centre of the view).
+  FVector GetPlannerFocus() const { return Focus; }
+
   /// Back to the first waypoint, with no score.
   void Restart();
+
+  /// Whether the mission is on (else free drive: no route, events or score).
+  /// Turning it either way restarts it.
+  bool IsActive() const { return bActive; }
+  void SetActive(bool bOn);
 
   /// Where the mission starts: the car is put there when it spawns and on
   /// R. Saved in the mission file; the first drive of a mission without one
@@ -121,6 +139,7 @@ private:
   void UpdateSummary(FServerDriveReport &Report) const;
 
   // Planning
+  void SetPlanningAt(bool bPlan, APlayerController &Controller, const FVector &Location, const FVector &Forward);
   void TickPlanner(APlayerController &Controller, float DeltaSeconds);
   bool MouseOnRoad(APlayerController &Controller, FVector &OutLocation) const;
   int32 PickWaypoint(APlayerController &Controller) const;
@@ -158,6 +177,7 @@ private:
   TArray<FString> LegViolations;
   const FServerDriveReport *LastReport = nullptr;
   int32 ReportCursor = 0;
+  bool bActive = false;
   bool bStarted = false;
   bool bComplete = false;
   bool bNoRoute = false;

@@ -10,10 +10,12 @@
 
 #include "carla/Logging.h"
 #include "carla/servercrowd/Navigation.h"
+#include "carla/servercrowd/CrowdTuning.h"
 #include "carla/servercrowd/WalkerManager.h"
 #include "carla/geom/Math.h"
 
 #include <algorithm>
+#include <limits>
 #include <iterator>
 #include <fstream>
 #include <mutex>
@@ -38,6 +40,13 @@ namespace servercrowd {
 
   static const float AREA_GRASS_COST =  1.0f;
   static const float AREA_ROAD_COST  = 10.0f;
+  // CARLA server crowd: the road's cost for walkers that may cross off the
+  // crosswalks (filter 1). At 10 a route only left the crosswalks when every
+  // one was a detour of ten times the road's width, so even with every walker
+  // allowed (carla.WalkerJaywalk 1) none was seen jaywalking. At 2 they cut
+  // across when a crosswalk is more than about twice as far; walking along a
+  // road rather than its sidewalk still costs double.
+  static const float AREA_ROAD_COST_JAYWALK = 2.0f;
 
   // return a random float
   static float frand() {
@@ -53,6 +62,7 @@ namespace servercrowd {
     _ready = false;
     _time_to_unblock = 0.0f;
     _mapped_walkers_id.clear();
+    _standing.clear();
     _mapped_vehicles_id.clear();
     _mapped_by_index.clear();
     _walkers_blocked_position.clear();
@@ -220,7 +230,7 @@ namespace servercrowd {
     // filter 1 can walk on roads
     _crowd->getEditableFilter(1)->setIncludeFlags(CARLA_TYPE_WALKABLE);
     _crowd->getEditableFilter(1)->setExcludeFlags(CARLA_TYPE_NONE);
-    _crowd->getEditableFilter(1)->setAreaCost(CARLA_AREA_ROAD, AREA_ROAD_COST);
+    _crowd->getEditableFilter(1)->setAreaCost(CARLA_AREA_ROAD, AREA_ROAD_COST_JAYWALK);
     _crowd->getEditableFilter(1)->setAreaCost(CARLA_AREA_GRASS, AREA_GRASS_COST);
 
     // Setup local avoidance params to different qualities.
@@ -483,7 +493,7 @@ namespace servercrowd {
     params.maxSpeed = 1.47f;
     params.collisionQueryRange = 10;
     params.obstacleAvoidanceType = 3;
-    params.separationWeight = 0.5f;
+    params.separationWeight = 2.0f;
     
     // set if the agent can cross roads or not
     if (frand() <= _probability_crossing) {
@@ -525,6 +535,146 @@ namespace servercrowd {
     return true;
   }
 
+  // distance from a point to a segment, on the ground (x, y)
+  static float DistancePointSegment2D(float px, float py, float ax, float ay, float bx, float by) {
+    const float dx = bx - ax, dy = by - ay;
+    const float l2 = dx * dx + dy * dy;
+    float t = l2 > 0.0f ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0.0f;
+    t = std::min(std::max(t, 0.0f), 1.0f);
+    const float ex = ax + t * dx - px, ey = ay + t * dy - py;
+    return std::sqrt(ex * ex + ey * ey);
+  }
+
+  bool Navigation::HasVehicleOnCrossing(carla::geom::Location from, carla::geom::Location to, float margin) const {
+    if (!_ready || _crowd == nullptr) {
+      return false;
+    }
+    const float dx = to.x - from.x, dy = to.y - from.y;
+    const float length = std::sqrt(dx * dx + dy * dy);
+    const int steps = std::max(1, static_cast<int>(length / 0.5f));
+    for (auto &&entry : _mapped_vehicles_id) {
+      const dtCrowdAgent *vehicle = _crowd->getAgent(entry.second);
+      if (vehicle == nullptr || !vehicle->active) {
+        continue;
+      }
+      // the box's corners on the ground (Recast x, z are Unreal x, y)
+      const float *obb = vehicle->params.obb;
+      const float cx = vehicle->npos[0], cy = vehicle->npos[2];
+      // quick reject: the walk's nearest point to the vehicle beyond its size
+      const float reach = std::sqrt((obb[0] - cx) * (obb[0] - cx) + (obb[2] - cy) * (obb[2] - cy)) + margin;
+      if (DistancePointSegment2D(cx, cy, from.x, from.y, to.x, to.y) > reach) {
+        continue;
+      }
+      for (int i = 0; i <= steps; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(steps);
+        const float px = from.x + dx * t, py = from.y + dy * t;
+        // inside the box?
+        bool inside = true;
+        for (int k = 0; k < 4 && inside; ++k) {
+          const float *a = &obb[k * 3];
+          const float *b = &obb[((k + 1) % 4) * 3];
+          const float cross = (b[0] - a[0]) * (py - a[2]) - (b[2] - a[2]) * (px - a[0]);
+          const float centre = (b[0] - a[0]) * (cy - a[2]) - (b[2] - a[2]) * (cx - a[0]);
+          inside = (cross >= 0.0f) == (centre >= 0.0f);
+        }
+        if (inside) {
+          return true;
+        }
+        for (int k = 0; k < 4; ++k) {
+          const float *a = &obb[k * 3];
+          const float *b = &obb[((k + 1) % 4) * 3];
+          if (DistancePointSegment2D(px, py, a[0], a[2], b[0], b[2]) < margin) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  bool Navigation::HasVehicleApproaching(carla::geom::Location from, carla::geom::Location to, float margin,
+                                         float seconds) const {
+    if (!_ready || _crowd == nullptr) {
+      return false;
+    }
+    const float wx = to.x - from.x, wy = to.y - from.y;
+    const float walk = std::sqrt(wx * wx + wy * wy);
+    if (walk < 0.01f) {
+      return false;
+    }
+    const float ux = wx / walk, uy = wy / walk;
+    for (auto &&entry : _mapped_vehicles_id) {
+      const dtCrowdAgent *vehicle = _crowd->getAgent(entry.second);
+      if (vehicle == nullptr || !vehicle->active) {
+        continue;
+      }
+      const float vx = vehicle->vel[0], vy = vehicle->vel[2];
+      const float speed = std::sqrt(vx * vx + vy * vy);
+      if (speed < 0.5f) {
+        continue;
+      }
+      const float px = vehicle->npos[0], py = vehicle->npos[2];
+      // reach: half its length (its front) plus the margin
+      const float *obb = vehicle->params.obb;
+      const float half_length = 0.5f * std::sqrt((obb[3] - obb[0]) * (obb[3] - obb[0]) + (obb[5] - obb[2]) * (obb[5] - obb[2]));
+      const float range = speed * seconds + half_length + margin;
+      if (DistancePointSegment2D(px, py, from.x, from.y, to.x, to.y) > range) {
+        continue;
+      }
+      // where its path (p + d s) crosses the walk's line (from + u t)
+      const float dx = vx / speed, dy = vy / speed;
+      const float denominator = dx * uy - dy * ux;
+      if (std::abs(denominator) < 0.05f) {
+        continue; // driving along the walk, not across it
+      }
+      const float qx = from.x - px, qy = from.y - py;
+      const float s = (qx * uy - qy * ux) / denominator; // along its path
+      const float t = (qx * dy - qy * dx) / denominator; // along the walk
+      if (t < -margin || t > walk + margin) {
+        continue; // passes beside the crossing
+      }
+      if (s < -half_length - margin) {
+        continue; // already past it
+      }
+      if ((s - half_length - margin) / speed <= seconds) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool Navigation::HasVehicleClosingIn(carla::geom::Location at, float radius, float min_speed) const {
+    if (!_ready || _crowd == nullptr) {
+      return false;
+    }
+    for (auto &&entry : _mapped_vehicles_id) {
+      const dtCrowdAgent *vehicle = _crowd->getAgent(entry.second);
+      if (vehicle == nullptr || !vehicle->active) {
+        continue;
+      }
+      const float vx = vehicle->vel[0], vy = vehicle->vel[2];
+      if (vx * vx + vy * vy < min_speed * min_speed) {
+        continue;
+      }
+      const float rx = at.x - vehicle->npos[0], ry = at.y - vehicle->npos[2];
+      if (vx * rx + vy * ry <= 0.0f) {
+        continue; // moving away
+      }
+      // nearest distance to its box
+      const float *obb = vehicle->params.obb;
+      float nearest = std::numeric_limits<float>::max();
+      for (int k = 0; k < 4; ++k) {
+        const float *a = &obb[k * 3];
+        const float *b = &obb[((k + 1) % 4) * 3];
+        nearest = std::min(nearest, DistancePointSegment2D(at.x, at.y, a[0], a[2], b[0], b[2]));
+      }
+      if (nearest < radius) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // create a new vehicle in crowd to be avoided by walkers
   bool Navigation::AddOrUpdateVehicle(VehicleCollisionInfo &vehicle) {
     namespace cg = carla::geom;
@@ -537,8 +687,11 @@ namespace servercrowd {
 
     DEBUG_ASSERT(_crowd != nullptr);
 
-    // get the bounding box extension plus some space around
-    float marge = 0.8f;
+    // get the bounding box extension plus some space around. CARLA server
+    // crowd: a walker inside this box is hit (killed), so only a little more
+    // than the car: 0.8 m killed walkers a car merely passed close to, now
+    // that walkers no longer swerve away from cars (CrowdTuning).
+    float marge = 0.3f;
     float hx = vehicle.bounding.extent.x + marge;
     float hy = vehicle.bounding.extent.y + marge;
     // define the 4 corners of the bounding box
@@ -576,6 +729,11 @@ namespace servercrowd {
           agent->npos[0] = vehicle.transform.location.x;
           agent->npos[1] = vehicle.transform.location.z;
           agent->npos[2] = vehicle.transform.location.y;
+          // CARLA server crowd: its velocity (Recast axes), so walkers can
+          // tell a moving vehicle from a stopped one (dtCrowd::hasVehicleNear)
+          agent->vel[0] = vehicle.velocity.x;
+          agent->vel[1] = vehicle.velocity.z;
+          agent->vel[2] = vehicle.velocity.y;
           // update its oriented bounding box
           agent->params.obb[0]  = box_corner1.x;
           agent->params.obb[1]  = box_corner1.z;
@@ -644,6 +802,9 @@ namespace servercrowd {
       dtCrowdAgent *agent = _crowd->getEditableAgent(index);
       if (agent) {
         agent->state = DT_CROWDAGENT_STATE_WALKING;
+        agent->vel[0] = vehicle.velocity.x;
+        agent->vel[1] = vehicle.velocity.z;
+        agent->vel[2] = vehicle.velocity.y;
       }
     }
 
@@ -667,16 +828,18 @@ namespace servercrowd {
     // get the internal walker index
     auto it = _mapped_walkers_id.find(id);
     if (it != _mapped_walkers_id.end()) {
+      const int index = it->second;
       // remove from crowd
       {
         // critical section, force single thread running this
         std::scoped_lock<std::mutex> lock(_mutex);
-        _crowd->removeAgent(it->second);
+        _crowd->removeAgent(index);
+        _standing.erase(index);
       }
       _walker_manager.RemoveWalker(id);
       // remove from mapping
       _mapped_walkers_id.erase(it);
-      _mapped_by_index.erase(it->second);
+      _mapped_by_index.erase(index);
 
       return true;
     }
@@ -684,15 +847,16 @@ namespace servercrowd {
     // get the internal vehicle index
     it = _mapped_vehicles_id.find(id);
     if (it != _mapped_vehicles_id.end()) {
+      const int index = it->second;
       // remove from crowd
       {
         // critical section, force single thread running this
         std::scoped_lock<std::mutex> lock(_mutex);
-        _crowd->removeAgent(it->second);
+        _crowd->removeAgent(index);
       }
       // remove from mapping
       _mapped_vehicles_id.erase(it);
-      _mapped_by_index.erase(it->second);
+      _mapped_by_index.erase(index);
 
       return true;
     }
@@ -835,6 +999,11 @@ namespace servercrowd {
 
     DEBUG_ASSERT(_crowd != nullptr);
 
+    // CARLA server crowd: the road's cost for jaywalkers, live from the
+    // tuning (carla.WalkerJaywalkRoadCost); routes planned from now on use it.
+    _crowd->getEditableFilter(1)->setAreaCost(CARLA_AREA_ROAD,
+        std::max(1.0f, GetCrowdTuning().jaywalk_road_cost));
+
     // Advance by the simulation time since the last update: in asynchronous mode the client skips frames (#10255).
     double dt = delta_seconds;
     if (_last_elapsed_seconds.has_value() && elapsed_seconds >= *_last_elapsed_seconds) {
@@ -880,8 +1049,37 @@ namespace servercrowd {
         continue;
       }
 
+      // CARLA server crowd: a walker on a crossing with a vehicle stopped
+      // within 1 m of it may step onto the road to get round it (filter 1),
+      // instead of pressing against its side until it drives off; back on the
+      // sidewalk it has its own filter again.
+      if (!ag->params.useObb) {
+        unsigned char area = 0;
+        const dtPolyRef ref = ag->corridor.getFirstPoly();
+        if (ref != 0) {
+          _nav_mesh->getPolyArea(ref, &area);
+        }
+        const bool on_road = area == CARLA_AREA_CROSSWALK || area == CARLA_AREA_ROAD;
+        auto detour = _detour_filter.find(i);
+        if (on_road && detour == _detour_filter.end()) {
+          for (int j = 0; j < ag->nneis; ++j) {
+            const dtCrowdAgent *nei = _crowd->getAgent(ag->neis[j].idx);
+            if (nei->params.useObb &&
+                nei->vel[0] * nei->vel[0] + nei->vel[2] * nei->vel[2] < 0.25f &&
+                _crowd->getDistanceBetweenAgentsSqr(i, ag->neis[j].idx) < 1.0f) {
+              _detour_filter[i] = ag->params.queryFilterType;
+              SetAgentFilter(i, 1);
+              break;
+            }
+          }
+        } else if (!on_road && area != 0 && detour != _detour_filter.end()) {
+          SetAgentFilter(i, detour->second);
+          _detour_filter.erase(detour);
+        }
+      }
+
       // check only pedestrians not paused, and no vehicles
-      if (!ag->params.useObb && !ag->paused) {
+      if (!ag->params.useObb && !ag->paused && _standing.count(i) == 0) {
         bool reset_target_pos = false;
         bool use_same_filter = false;
 
@@ -923,6 +1121,41 @@ namespace servercrowd {
     if (_time_to_unblock >= AGENT_UNBLOCK_TIME) {
       _time_to_unblock = 0.0f;
     }
+  }
+
+  bool Navigation::GetWalkerDebug(ActorId id, carla::geom::Location &position, carla::geom::Vector3D &velocity,
+      carla::geom::Vector3D &desired, std::vector<carla::geom::Location> &corners, bool &standing,
+      unsigned char &area, int &filter) const {
+    if (!_ready || _crowd == nullptr) {
+      return false;
+    }
+    auto it = _mapped_walkers_id.find(id);
+    if (it == _mapped_walkers_id.end() || it->second < 0) {
+      return false;
+    }
+    std::scoped_lock<std::mutex> lock(_mutex);
+    const dtCrowdAgent *agent = _crowd->getAgent(it->second);
+    if (agent == nullptr || !agent->active) {
+      return false;
+    }
+    // Detour is y up
+    position = carla::geom::Location(agent->npos[0], agent->npos[2], agent->npos[1]);
+    velocity = carla::geom::Vector3D(agent->vel[0], agent->vel[2], agent->vel[1]);
+    desired = carla::geom::Vector3D(agent->dvel[0], agent->dvel[2], agent->dvel[1]);
+    corners.clear();
+    for (int i = 0; i < agent->ncorners; ++i) {
+      const float *corner = &agent->cornerVerts[i * 3];
+      corners.emplace_back(corner[0], corner[2], corner[1]);
+    }
+    standing = _standing.count(it->second) != 0;
+    // the navmesh area it stands on and its query filter (1: may jaywalk)
+    area = 0;
+    const dtPolyRef ref = agent->corridor.getFirstPoly();
+    if (ref != 0) {
+      _nav_mesh->getPolyArea(ref, &area);
+    }
+    filter = agent->params.queryFilterType;
+    return true;
   }
 
   // get the walker current transform
@@ -1127,6 +1360,27 @@ namespace servercrowd {
     _probability_crossing = percentage;
   }
 
+  // CARLA server crowd: draw again, for every walker, whether it may cross
+  // roads off the crosswalks, with the current probability (the factor
+  // changed while running). A walker let onto the road for now to get round
+  // a stopped vehicle (_detour_filter) gets the new draw when it is back on
+  // the sidewalk. Routes already planned keep their path; the next follow it.
+  void Navigation::RerollCrossing()
+  {
+    if (!_ready || _crowd == nullptr) {
+      return;
+    }
+    for (auto &&entry : _mapped_walkers_id) {
+      const int filter = frand() < _probability_crossing ? 1 : 0;
+      auto detour = _detour_filter.find(entry.second);
+      if (detour != _detour_filter.end()) {
+        detour->second = filter;
+      } else {
+        SetAgentFilter(entry.second, filter);
+      }
+    }
+  }
+
   // set an agent as paused for the crowd
   void Navigation::PauseAgent(ActorId id, bool pause) {
     // check if all is ready
@@ -1148,16 +1402,34 @@ namespace servercrowd {
       return;
     }
 
-    // get the walker
-    dtCrowdAgent *agent;
-    {
-      // critical section, force single thread running this
-      std::scoped_lock<std::mutex> lock(_mutex);
-      agent = _crowd->getEditableAgent(index);
+    // Rather than Detour's "paused" (out of the crowd's separation and
+    // collisions, so walkers waiting at one spot stand inside each other),
+    // stand still on a zero velocity and go back to the target afterwards.
+    std::scoped_lock<std::mutex> lock(_mutex);
+    dtCrowdAgent *agent = _crowd->getEditableAgent(index);
+    if (agent == nullptr) {
+      return;
     }
-
-    // mark
-    agent->paused = pause;
+    if (pause) {
+      if (_standing.count(index) != 0) {
+        return; // standing already
+      }
+      StandingTarget target;
+      target.ref = agent->targetRef;
+      dtVcopy(target.pos, agent->targetPos);
+      _standing[index] = target;
+      const float zero[3] = { 0.0f, 0.0f, 0.0f };
+      _crowd->requestMoveVelocity(index, zero);
+    } else {
+      auto standing = _standing.find(index);
+      if (standing == _standing.end()) {
+        return;
+      }
+      if (standing->second.ref != 0) {
+        _crowd->requestMoveTarget(index, standing->second.ref, standing->second.pos);
+      }
+      _standing.erase(standing);
+    }
   }
 
   bool Navigation::HasVehicleNear(ActorId id, float distance, carla::geom::Location direction) {

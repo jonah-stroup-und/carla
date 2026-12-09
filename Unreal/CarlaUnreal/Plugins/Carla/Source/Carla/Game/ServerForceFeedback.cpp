@@ -220,6 +220,12 @@ namespace
   /// The rumble's peak, of full, and period (us).
   constexpr float ServerFfbRumbleLevel = 0.6f;
   constexpr uint32 ServerFfbRumblePeriod = 35000;
+  /// Over a solid line, a rumble strip's buzz: its level, of full, its
+  /// period (us; one buzz at every speed, 40 Hz), and the speed it is full
+  /// by (m/s; none at a standstill).
+  constexpr float ServerFfbStripLevel = 0.35f;
+  constexpr uint32 ServerFfbStripPeriod = 25000;
+  constexpr float ServerFfbStripFullSpeed = 4.0f;
 
   struct FServerFfbSettings
   {
@@ -228,6 +234,7 @@ namespace
     float Centering = 1.0f;
     float Damping = 1.0f;
     float Collisions = 1.0f;
+    float RumbleStrips = 1.0f;
     uint32 Vendor = 0x0EB7;
   };
 
@@ -303,13 +310,24 @@ public:
     const float Damper = Strength * Settings.Damping * FMath::Lerp(ServerFfbDamperStill, ServerFfbDamperMoving, Moving);
     const float Friction = bDriving ? Strength * Settings.Damping * ServerFfbFrictionStill * FMath::Exp(-FMath::Abs(Speed) / ServerFfbFrictionSpeed) : 0.0f;
     const float Push = bDriving ? Strength * Settings.Collisions * Jolt : 0.0f;
-    const float Shake = bDriving ? Strength * Settings.Collisions * ServerFfbRumbleLevel * Rumble : 0.0f;
+    float Shake = bDriving ? Strength * Settings.Collisions * ServerFfbRumbleLevel * Rumble : 0.0f;
+    uint32 Period = ServerFfbRumblePeriod;
+    // A rumble strip's buzz. The collision's rumble, while it is the
+    // stronger, has the one sine effect.
+    const float Strip = bDriving && bOnStrip
+        ? Strength * Settings.RumbleStrips * ServerFfbStripLevel * FMath::Clamp(FMath::Abs(Speed) / ServerFfbStripFullSpeed, 0.0f, 1.0f)
+        : 0.0f;
+    if (Strip > Shake)
+    {
+      Shake = Strip;
+      Period = ServerFfbStripPeriod;
+    }
 
     bool bOk = SetCondition(Effects[SpringEffect], Sent[SpringEffect], ServerFfbLevel(Spring));
     bOk = bOk && SetCondition(Effects[DamperEffect], Sent[DamperEffect], ServerFfbLevel(Damper));
     bOk = bOk && SetCondition(Effects[FrictionEffect], Sent[FrictionEffect], ServerFfbLevel(Friction));
     bOk = bOk && SetConstant(ServerFfbLevel(Push));
-    bOk = bOk && SetPeriodic(ServerFfbLevel(Shake));
+    bOk = bOk && SetPeriodic(ServerFfbLevel(Shake), Period);
     if (bOk)
     {
       Failures = 0;
@@ -331,6 +349,8 @@ public:
     Jolt = FMath::Clamp(Jolt + Size * FMath::Clamp(Side, -1.0f, 1.0f), -1.0f, 1.0f);
     Rumble = FMath::Max(Rumble, Size);
   }
+
+  void SetOnRumbleStrip(bool bOn) { bOnStrip = bOn; }
 
   bool IsActive() const { return Device != nullptr; }
 
@@ -541,13 +561,13 @@ private:
     return true;
   }
 
-  bool SetPeriodic(int32 Level)
+  bool SetPeriodic(int32 Level, uint32 Period)
   {
-    if (Level == Sent[RumbleEffect])
+    if (Level == Sent[RumbleEffect] && (Level == 0 || Period == SentPeriod))
     {
       return true;
     }
-    FServerFfbPeriodic Periodic{static_cast<uint32>(FMath::Abs(Level)), 0, 0, ServerFfbRumblePeriod};
+    FServerFfbPeriodic Periodic{static_cast<uint32>(FMath::Abs(Level)), 0, 0, Period};
     FServerFfbEffect Parameters = MakeEffect();
     Parameters.cbTypeSpecificParams = sizeof(Periodic);
     Parameters.lpvTypeSpecificParams = &Periodic;
@@ -556,6 +576,7 @@ private:
       return false;
     }
     Sent[RumbleEffect] = Level;
+    SentPeriod = Period;
     return true;
   }
 
@@ -582,6 +603,7 @@ private:
         if ((*Object)->TryGetNumberField(TEXT("centering"), Number)) { Loaded.Centering = static_cast<float>(Number); }
         if ((*Object)->TryGetNumberField(TEXT("damping"), Number)) { Loaded.Damping = static_cast<float>(Number); }
         if ((*Object)->TryGetNumberField(TEXT("collisions"), Number)) { Loaded.Collisions = static_cast<float>(Number); }
+        if ((*Object)->TryGetNumberField(TEXT("rumble_strips"), Number)) { Loaded.RumbleStrips = static_cast<float>(Number); }
       }
     }
     if (Loaded.Vendor != Settings.Vendor)
@@ -589,8 +611,9 @@ private:
       Close(); // a different device
     }
     Settings = Loaded;
-    UE_LOG(LogCarlaServerForceFeedback, Log, TEXT("Force feedback: %s, strength %.2f, centring %.2f, damping %.2f, collisions %.2f"),
-        Settings.bEnabled ? TEXT("on") : TEXT("off"), Settings.Strength, Settings.Centering, Settings.Damping, Settings.Collisions);
+    UE_LOG(LogCarlaServerForceFeedback, Log, TEXT("Force feedback: %s, strength %.2f, centring %.2f, damping %.2f, collisions %.2f, rumble strips %.2f"),
+        Settings.bEnabled ? TEXT("on") : TEXT("off"), Settings.Strength, Settings.Centering, Settings.Damping, Settings.Collisions,
+        Settings.RumbleStrips);
   }
 
   FString ConfigPath;
@@ -608,6 +631,8 @@ private:
 
   float Jolt = 0.0f;
   float Rumble = 0.0f;
+  bool bOnStrip = false;
+  uint32 SentPeriod = ServerFfbRumblePeriod;
   int32 Failures = 0;
 };
 
@@ -623,6 +648,11 @@ void FServerForceFeedback::Tick(float DeltaSeconds, float SpeedMetersPerSecond, 
 void FServerForceFeedback::AddImpact(float Impulse, float Side)
 {
   Impl->AddImpact(Impulse, Side);
+}
+
+void FServerForceFeedback::SetOnRumbleStrip(bool bOn)
+{
+  Impl->SetOnRumbleStrip(bOn);
 }
 
 bool FServerForceFeedback::IsActive() const

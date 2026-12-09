@@ -7,6 +7,7 @@
 #pragma once
 
 #include "carla/geom/Location.h"
+#include "carla/geom/Vector3D.h"
 #include "carla/rpc/ActorId.h"
 #include "carla/rpc/TrafficLightState.h"
 
@@ -22,10 +23,12 @@ namespace servercrowd {
   public:
 
     /// A traffic light and one of the places where it stops traffic: the
-    /// stop waypoints of client::TrafficLight::GetStopWaypoints, in meters.
+    /// stop waypoints of client::TrafficLight::GetStopWaypoints, in meters,
+    /// and the way traffic drives there (a unit vector).
     struct TrafficLightStop {
       rpc::ActorId traffic_light;
       geom::Location location;
+      geom::Vector3D direction;
     };
 
     virtual ~CrowdWorld() = default;
@@ -35,6 +38,13 @@ namespace servercrowd {
 
     /// The current state of a traffic light from GetTrafficLightStops().
     virtual rpc::TrafficLightState GetTrafficLightState(rpc::ActorId traffic_light) = 0;
+
+    /// Seconds a walker has to cross the road a (red) traffic light stops:
+    /// how much green the traffic alongside the crossing has left. 0 while
+    /// that traffic is not green; very large when there is no limit.
+    virtual float GetCrossingTimeLeft(rpc::ActorId /*traffic_light*/) {
+      return 1.0e6f;
+    }
   };
 
 } // namespace servercrowd

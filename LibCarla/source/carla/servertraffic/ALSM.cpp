@@ -261,7 +261,10 @@ void ALSM::UpdateData(const bool hybrid_physics_mode, const Actor &vehicle,
     cg::Location previous_location = simulation_state.GetLocation(actor_id);
     cg::Location previous_end_location = simulation_state.GetHybridEndLocation(actor_id);
     cg::Vector3D displacement = (previous_end_location - previous_location);
-    vehicle_velocity = displacement * INV_HYBRID_DT;
+    // Moved once a frame (synchronous: the server traffic), over that frame.
+    const double step_seconds = parameters.GetSynchronousMode() ?
+        std::clamp(current_timestamp.delta_seconds, 0.001, 0.1) : HYBRID_MODE_DT;
+    vehicle_velocity = displacement * static_cast<float>(1.0 / step_seconds);
   }
 
   // Updated kinematic state object.

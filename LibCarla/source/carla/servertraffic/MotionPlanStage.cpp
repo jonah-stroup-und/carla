@@ -29,6 +29,8 @@ using constants::HybridMode::HYBRID_MODE_DT;
 using constants::HybridMode::HYBRID_MODE_DT_FL;
 using constants::PID::DT;
 using constants::Collision::EPSILON;
+using constants::Collision::PEDESTRIAN_DECELERATION;
+using constants::Collision::PEDESTRIAN_EMERGENCY_MARGIN;
 
 MotionPlanStage::MotionPlanStage(
   const std::vector<ActorId> &vehicle_id_list,
@@ -104,6 +106,11 @@ void MotionPlanStage::Update(const unsigned long index) {
 
   // Don't enter junction if there isn't enough free space after the junction.
   bool safe_after_junction = SafeAfterJunction(localization, tl_hazard, collision_emergency_stop);
+  if (safe_after_junction) {
+    blocked_after_junction.erase(actor_id);
+  } else {
+    blocked_after_junction.insert(actor_id);
+  }
 
   // In case of collision or traffic light hazard.
   bool emergency_stop = tl_hazard || collision_emergency_stop || !safe_after_junction;
@@ -420,8 +427,12 @@ void MotionPlanStage::Update(const unsigned long index) {
     // Find a location ahead of the vehicle for teleportation to achieve intended velocity.
     if (!emergency_stop && (parameters.GetSynchronousMode() || elapsed_time > HYBRID_MODE_DT)) {
 
-      // Target displacement magnitude to achieve target velocity.
-      const float target_displacement = dynamic_target_velocity * HYBRID_MODE_DT_FL;
+      // Target displacement magnitude to achieve target velocity. Stepped
+      // every frame (the server traffic): over this frame's time, not the
+      // client's fixed 0.05 s, or a car moves at 0.05 / dt times its speed.
+      const float step_seconds = parameters.GetSynchronousMode() ?
+          static_cast<float>(std::clamp(current_timestamp.delta_seconds, 0.001, 0.1)) : HYBRID_MODE_DT_FL;
+      const float target_displacement = dynamic_target_velocity * step_seconds;
       SimpleWaypointPtr teleport_target = waypoint_buffer.front();
       cg::Transform target_base_transform = teleport_target->GetTransform();
       cg::Location target_base_location = target_base_transform.location;
@@ -603,6 +614,22 @@ std::pair<bool, float> MotionPlanStage::CollisionHandling(const CollisionHazardD
     const float available_distance_margin = collision_hazard.available_distance_margin;
 
     const float other_speed_along_heading = cg::Math::Dot(other_velocity, vehicle_heading);
+
+    // Server traffic: a pedestrian in the way is not a lead vehicle to follow
+    // and creep up on (to CRITICAL_BRAKING_MARGIN, 0.2 m): the car slows
+    // smoothly to a stop PEDESTRIAN_STOP_GAP short of it (the margin already
+    // keeps that gap) and waits there until the way is clear.
+    if (simulation_state.GetType(other_actor_id) == ActorType::Pedestrian) {
+      const float margin = std::max(available_distance_margin, 0.0f);
+      const float stopping_speed = std::sqrt(2.0f * PEDESTRIAN_DECELERATION * margin);
+      dynamic_target_velocity = std::min(max_target_velocity, margin < 0.5f ? 0.0f : stopping_speed);
+      // full braking once within 1.5 m of the stop gap: easing down to it,
+      // a turning car still touched the pedestrian at walking pace
+      if (available_distance_margin < PEDESTRIAN_EMERGENCY_MARGIN) {
+        collision_emergency_stop = true;
+      }
+      return {collision_emergency_stop, dynamic_target_velocity};
+    }
 
     // Consider collision avoidance decisions only if there is positive relative velocity
     // of the ego vehicle (meaning, ego vehicle is closing the gap to the lead vehicle).

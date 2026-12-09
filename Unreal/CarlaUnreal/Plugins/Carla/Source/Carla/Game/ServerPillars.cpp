@@ -11,6 +11,7 @@
 #include "Carla/Vehicle/CarlaWheeledVehicle.h"
 
 #include <util/ue-header-guard-begin.h>
+#include "HAL/IConsoleManager.h"
 #include "Components/BoxComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -29,6 +30,12 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogCarlaServerPillars, Log, All);
 
+static TAutoConsoleVariable<bool> CVarPillarCarsPartHidden(
+    TEXT("carla.PillarCarsPartHidden"), true,
+    TEXT("A-pillar monitor: warn about a car (not a pedestrian or two-wheeler) as soon as its centre is behind ")
+    TEXT("the pillar. Off: only when it is mostly hidden, like everyone else, which a car within the monitor's ")
+    TEXT("range never is (it is far wider than the pillar's shadow)."));
+
 namespace
 {
   /// The light is the mirror material showing only its indicator disc, on
@@ -39,8 +46,8 @@ namespace
   constexpr double PillarReloadCheckSeconds = 0.5;
 
   /// Road users nearer or further than this (cm) are ignored.
-  constexpr float PillarMinRange = 150.0f;
-  constexpr float PillarMaxRange = 2000.0f; // about 65 ft
+  constexpr float PillarMinRange = 5.0f;
+  constexpr float PillarMaxRange = 900.0f; // about 20 ft
   /// Of the road user's centre and four edge points, how many the pillar
   /// must cover (the centre always among them).
   constexpr int32 PillarHiddenPoints = 3;
@@ -58,7 +65,7 @@ namespace
   constexpr int32 PillarChimeBeeps = 2;
   constexpr float PillarChimeBeepSeconds = 0.14f;
   constexpr float PillarChimeGapSeconds = 0.08f;
-  constexpr float PillarChimeVolume = 0.4f;
+  constexpr float PillarChimeVolume = 0.1f;
 
   struct FPillarSettings
   {
@@ -110,6 +117,14 @@ public:
   EServerWarningMode Mode;
   bool bTest = false;
 
+  void PlayChime()
+  {
+    if (Chime)
+    {
+      Chime->Play();
+    }
+  }
+
   bool HasPillars() const
   {
     return Pillars[Left].bValid || Pillars[Right].bValid;
@@ -154,6 +169,7 @@ public:
       // at the height the driver would look for it.
       TArray<FVector, TInlineAllocator<5>> Points;
       bool bVulnerable = false;
+      bool bCar = false;
       if (const ACarlaWheeledVehicle *OtherVehicle = Cast<ACarlaWheeledVehicle>(Other))
       {
         const UBoxComponent *Box = OtherVehicle->GetVehicleBoundingBox();
@@ -170,6 +186,7 @@ public:
         Points.Add(Centre + Rotation.RotateVector(FVector(0.0f, Extent.Y, 0.0f)));
         Points.Add(Centre - Rotation.RotateVector(FVector(0.0f, Extent.Y, 0.0f)));
         bVulnerable = Extent.Y < PillarTwoWheelerHalfWidth;
+        bCar = !bVulnerable;
       }
       else if (const ACharacter *Walker = Cast<ACharacter>(Other))
       {
@@ -208,7 +225,10 @@ public:
         {
           Covered += Covers(Pillars[Side], Frame, Points[Index]) ? 1 : 0;
         }
-        if (Covered < FMath::Min(PillarHiddenPoints, Points.Num()))
+        const int32 Needed = bCar && CVarPillarCarsPartHidden.GetValueOnGameThread()
+            ? 1 // its centre (carla.PillarCarsPartHidden)
+            : FMath::Min(PillarHiddenPoints, Points.Num());
+        if (Covered < Needed)
         {
           continue;
         }
@@ -464,6 +484,11 @@ EServerWarningMode FServerPillars::GetMode() const
 
 void FServerPillars::SetMode(EServerWarningMode Mode)
 {
+  // Switching to visual + audio plays the chime once, to hear it.
+  if (Mode == EServerWarningMode::VisualAudio && Impl->Mode != Mode)
+  {
+    Impl->PlayChime();
+  }
   Impl->Mode = Mode;
 }
 

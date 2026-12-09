@@ -38,6 +38,8 @@ namespace servercrowd {
       rpc::ActorId id;
       geom::Transform transform;
       geom::BoundingBox bounding_box;
+      /// m/s: walkers do not wait at the kerb for a stopped vehicle.
+      geom::Vector3D velocity;
     };
 
     struct WalkerState {
@@ -58,6 +60,10 @@ namespace servercrowd {
 
     /// Probability (0 to 1) that a walker's route crosses roads off crosswalks.
     void SetPedestriansCrossFactor(float probability);
+
+    /// Draws again, for every walker, whether it may cross roads off the
+    /// crosswalks (after the factor changed).
+    void RerollCrossing();
 
     /// A random walkable location (meters), for spawning and targets.
     bool GetRandomLocation(geom::Location &location) const;
@@ -81,6 +87,48 @@ namespace servercrowd {
         std::vector<rpc::ActorId> &killed);
 
     size_t GetNumberOfWalkers() const { return _walkers.size(); }
+
+    /// A polygon of the navmesh: its corners (meters, world space) and its
+    /// area, a NavAreas value (0 blocked, 1 sidewalk, 2 crosswalk, 3 road,
+    /// 4 grass).
+    struct NavPolygon {
+      std::vector<geom::Location> vertices;
+      unsigned char area = 0;
+    };
+
+    /// The navmesh's walkable polygons with a corner within @a radius (m,
+    /// horizontally) of @a centre: what the walkers path on, for drawing it.
+    void GetNavPolygons(const geom::Location &centre, float radius, std::vector<NavPolygon> &out) const;
+
+    /// What a walker is doing, for drawing it (meters, m/s).
+    struct WalkerDebug {
+      rpc::ActorId id = 0;
+      geom::Location position;
+      /// Where it is going, and where its path asks it to go: the difference
+      /// is the crowd's collision avoidance steering it.
+      geom::Vector3D velocity;
+      geom::Vector3D desired;
+      /// The local path it steers along, towards its next route point.
+      std::vector<geom::Location> corners;
+      /// Its route from the next point on, and per point whether it stops
+      /// there to check for lights and cars before crossing.
+      std::vector<geom::Location> route;
+      std::vector<bool> route_stops;
+      /// 0 idle, 1 walking, 2 in an event (waiting at a kerb), 3 stopped.
+      int state = 0;
+      /// Why it waits (WalkerInfo::wait_reason) and for which light.
+      int wait_reason = 0;
+      rpc::ActorId wait_light = 0;
+      /// Standing still, waiting.
+      bool standing = false;
+      /// The navmesh area it is on (NavAreas) and its query filter (1: it
+      /// may cross roads off the crosswalks).
+      unsigned char area = 0;
+      int filter = 0;
+    };
+
+    /// Every walker within @a radius (m, horizontally) of @a centre.
+    void GetWalkerDebug(const geom::Location &centre, float radius, std::vector<WalkerDebug> &out) const;
 
   private:
 

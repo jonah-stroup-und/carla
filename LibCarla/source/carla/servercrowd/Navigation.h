@@ -49,6 +49,7 @@ namespace servercrowd {
     carla::rpc::ActorId id;
     carla::geom::Transform transform;
     carla::geom::BoundingBox bounding;
+    carla::geom::Vector3D velocity; // m/s
   };
 
   /// Manage the pedestrians navigation, using the Recast & Detour library for low level calculations.
@@ -104,12 +105,35 @@ namespace servercrowd {
     void UpdateCrowd(double elapsed_seconds, double delta_seconds);
     /// get a random location for navigation
     bool GetRandomLocation(carla::geom::Location &location, dtQueryFilter * filter = nullptr) const;
+    /// the loaded navmesh (nullptr before Load), read only: for drawing it
+    const dtNavMesh *GetNavMesh() const { return _nav_mesh; }
+    /// debug: a walker's crowd state (meters, CARLA axes): its position, its
+    /// actual and desired velocity (the difference is the avoidance at work),
+    /// the local path corners it steers along, and whether it stands waiting
+    bool GetWalkerDebug(ActorId id, carla::geom::Location &position, carla::geom::Vector3D &velocity,
+        carla::geom::Vector3D &desired, std::vector<carla::geom::Location> &corners, bool &standing,
+        unsigned char &area, int &filter) const;
+    /// the routes, read only: for debugging
+    const WalkerManager &GetWalkerManager() const { return _walker_manager; }
     /// set the probability that an agent could cross the roads in its path following
     void SetPedestriansCrossFactor(float percentage);
+    /// draw again, per walker, whether it may cross roads off the crosswalks
+    void RerollCrossing();
     /// set an agent as paused for the crowd
     void PauseAgent(ActorId id, bool pause);
     /// return if the agent has a vehicle near (as neighbour)
     bool HasVehicleNear(ActorId id, float distance, carla::geom::Location direction);
+    /// CARLA server crowd: whether a vehicle's box comes within @a margin (m)
+    /// of the walk from @a from to @a to (Unreal axes, m).
+    bool HasVehicleOnCrossing(carla::geom::Location from, carla::geom::Location to, float margin) const;
+    /// CARLA server crowd: whether a moving vehicle will reach the walk from
+    /// @a from to @a to (Unreal axes, m; widened by @a margin) within
+    /// @a seconds, going the way it is going.
+    bool HasVehicleApproaching(carla::geom::Location from, carla::geom::Location to, float margin, float seconds) const;
+    /// CARLA server crowd: whether a vehicle moving faster than @a min_speed
+    /// (m/s) has its box within @a radius (m) of @a at and is closing on it,
+    /// whichever way it points (a car turning into the crossing).
+    bool HasVehicleClosingIn(carla::geom::Location at, float radius, float min_speed) const;
     /// make agent look at some location
     bool SetWalkerLookAt(ActorId id, carla::geom::Location location);
     /// return if the agent has been killed by a vehicle
@@ -135,6 +159,9 @@ namespace servercrowd {
     /// mapping Id
     std::unordered_map<ActorId, int> _mapped_walkers_id;
     std::unordered_map<ActorId, int> _mapped_vehicles_id;
+    /// CARLA server crowd: walkers let onto road polygons to get round a vehicle
+    /// stopped on their crossing, with the filter to give them back.
+    std::unordered_map<int, int> _detour_filter;
     // mapping by index also
     std::unordered_map<int, ActorId> _mapped_by_index;
     /// store walkers yaw angle from previous tick
@@ -142,6 +169,15 @@ namespace servercrowd {
     /// saves the position of each actor at intervals and check if any is blocked
     std::unordered_map<int, carla::geom::Vector3D> _walkers_blocked_position;
     double _time_to_unblock { 0.0 };
+    /// walkers waiting (at a crossing, PauseAgent): standing still on a zero
+    /// velocity but still in the crowd's separation and collisions, so a
+    /// group waiting at one corner spreads out instead of stacking up; with
+    /// the target each goes on to afterwards
+    struct StandingTarget {
+      dtPolyRef ref;
+      float pos[3];
+    };
+    std::unordered_map<int, StandingTarget> _standing;
 
     /// walker manager for the route planning with events
     WalkerManager _walker_manager;

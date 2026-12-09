@@ -74,6 +74,22 @@ void UTrafficLightController::RemoveTrafficLight(UTrafficLightComponent * Traffi
   TrafficLights.Remove(TrafficLight);
 }
 
+void UTrafficLightController::MergeFrom(UTrafficLightController &Other)
+{
+  for (UTrafficLightComponent *Light : Other.TrafficLights)
+  {
+    if (Light != nullptr)
+    {
+      AddTrafficLight(Light);
+    }
+  }
+  for (FCarlaActor *Light : Other.TrafficLightCarlaActors)
+  {
+    TrafficLightCarlaActors.AddUnique(Light);
+  }
+  Other.EmptyTrafficLights();
+}
+
 void UTrafficLightController::AddCarlaActorTrafficLight(FCarlaActor* CarlaActor)
 {
   TrafficLightCarlaActors.Add(CarlaActor);

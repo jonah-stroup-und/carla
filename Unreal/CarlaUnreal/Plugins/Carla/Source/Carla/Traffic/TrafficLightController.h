@@ -76,6 +76,10 @@ public:
   UFUNCTION(Category = "Traffic Controller", BlueprintCallable)
   void RemoveTrafficLight(UTrafficLightComponent * TrafficLight);
 
+  /// Takes Other's lights (components and CARLA actors), so they switch
+  /// with this controller's; Other is left with none.
+  void MergeFrom(UTrafficLightController &Other);
+
   void AddCarlaActorTrafficLight(FCarlaActor* CarlaActor);
 
   void RemoveCarlaActorTrafficLight(FCarlaActor* CarlaActor);

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <unordered_set>
 #include "carla/servertraffic/DataStructures.h"
 #include "carla/servertraffic/InMemoryMap.h"
 #include "carla/servertraffic/LocalizationUtils.h"
@@ -116,6 +117,17 @@ public:
   void SetCycleTimestamp(const cc::Timestamp &timestamp);
 
   void Update(const unsigned long index);
+
+  /// Server traffic, diagnostics: whether the vehicle was last held at a
+  /// junction's entrance for want of room after it.
+  bool IsBlockedAfterJunction(const ActorId actor_id) const {
+    return blocked_after_junction.count(actor_id) != 0u;
+  }
+
+private:
+  std::unordered_set<ActorId> blocked_after_junction;
+
+public:
 
   void RemoveActor(const ActorId actor_id);
 

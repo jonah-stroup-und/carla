@@ -64,6 +64,16 @@ public:
 
 private:
 
+  /// Whether Node is in the goal's own lane: within half a lane of the line
+  /// through GoalLane along its direction (a waypoint placed in a turn lane
+  /// holds the route to that lane, not the lane beside it).
+  bool IsInGoalLane(int32 Node, int32 GoalLane) const;
+
+  /// One A* search to a goal node; its cost (cm), or a negative one when
+  /// there is no route.
+  float Search(const TArray<int32> &Starts, const FVector &Target, float Radius, int32 GoalLane, bool bOwnLane,
+      TArray<int32> &OutPath) const;
+
   struct FNode
   {
     FVector Location = FVector::ZeroVector;

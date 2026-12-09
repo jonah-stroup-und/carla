@@ -69,6 +69,11 @@ struct FServerPlayerSettings
   EServerWarningMode BlindSpot = EServerWarningMode::Off;
   EServerWarningMode Pillars = EServerWarningMode::Off;
   bool bWarningTest = false;
+  /// -server-observe: no car; the mission planner's top-down map is open, to
+  /// watch the traffic and walkers (testing).
+  bool bObserve = false;
+  /// -server-speed=X: the game runs X times real time (world time dilation).
+  float TimeDilation = 1.0f;
 
   bool IsEnabled() const { return bEnabled; }
 
@@ -123,6 +128,11 @@ public:
 
   /// Spawns the vehicle on the first call, then reads input and drives it.
   void Tick(float DeltaSeconds);
+
+  /// With -server-observe, where the map first looks (world, cm: the
+  /// mission's start, in the city): the server traffic keeps its bubble of
+  /// cars round it, as round a driver. False when not observing.
+  static bool GetObserverCentre(FVector &OutCentre);
 
 private:
 

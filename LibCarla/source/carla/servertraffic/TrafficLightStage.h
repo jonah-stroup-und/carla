@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include <string>
 #include "carla/servertraffic/DataStructures.h"
 #include "carla/servertraffic/Parameters.h"
 #include "carla/servertraffic/RandomGenerator.h"
@@ -58,6 +59,11 @@ public:
   void RemoveActor(const ActorId actor_id) override;
 
   void Reset() override;
+
+  /// Server traffic, diagnostics: where a vehicle stands in a non-signalised
+  /// junction's queue ("" when in none): its place, the queue's length and
+  /// the vehicle at its front, which alone may enter.
+  std::string DescribeJunctionQueue(const ActorId actor_id) const;
 };
 
 } // namespace servertraffic

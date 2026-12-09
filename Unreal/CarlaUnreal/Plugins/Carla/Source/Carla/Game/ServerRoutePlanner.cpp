@@ -33,6 +33,17 @@ namespace
   /// And costs this much on top of its length (cm), so a route only changes
   /// lanes when it has to.
   constexpr float RouteLaneChangePenalty = 1500.0f;
+  /// And up to this much more the further along its lane it is made (cm), so
+  /// that of equally short routes the one changing lanes earliest wins: the
+  /// same cost anywhere, the search settled on the last chance, right before
+  /// a turn.
+  constexpr float RouteLaneChangeLatePenalty = 500.0f;
+  /// A node is in a goal's own lane within this of the lane's centre line
+  /// (cm): half a lane.
+  constexpr float RouteOwnLaneHalfWidth = 150.0f;
+  /// The route to a waypoint's own lane is taken unless it is this much
+  /// longer than one ending in any lane beside it (cm).
+  constexpr float RouteOwnLaneDetour = 15000.0f;
   /// The spatial grid's cell size (cm).
   constexpr float RouteGridCell = 2000.0f;
   /// Goal nodes must be within this height of the target (cm): not a bridge
@@ -207,7 +218,14 @@ void FServerRoadGraph::Build(const carla::road::Map &Map)
           continue; // the lane ends first
         }
         const int32 To = NodeAt(*NeighbourLane, Ahead.s);
-        Edges[Node].Add({To, static_cast<float>(FVector::Dist(Nodes[Node].Location, Nodes[To].Location)) + RouteLaneChangePenalty});
+        // how far along its own lane the change is made (0 at its start)
+        float Late = 0.0f;
+        if (const FLane *Own = Lanes.Find(RouteLaneKey(Waypoint)); Own != nullptr && Own->Num > 1)
+        {
+          Late = static_cast<float>(Node - Own->First) / static_cast<float>(Own->Num - 1);
+        }
+        Edges[Node].Add({To, static_cast<float>(FVector::Dist(Nodes[Node].Location, Nodes[To].Location)) +
+            RouteLaneChangePenalty + RouteLaneChangeLatePenalty * Late});
         ++LaneChanges;
         break;
       }
@@ -361,11 +379,44 @@ bool FServerRoadGraph::IsGoal(int32 Node, int32 GoalLane, const FVector &Target,
   return FVector::DotProduct(A.GetSafeNormal(), B.GetSafeNormal()) >= RouteGoalAlignment;
 }
 
+bool FServerRoadGraph::IsInGoalLane(int32 Node, int32 GoalLane) const
+{
+  const FNode &Lane = Nodes[GoalLane];
+  const FVector Along = FVector(Lane.Direction.X, Lane.Direction.Y, 0.0f).GetSafeNormal();
+  const FVector Offset = Nodes[Node].Location - Lane.Location;
+  const float Lateral = FMath::Abs(Along.X * Offset.Y - Along.Y * Offset.X);
+  return Lateral < RouteOwnLaneHalfWidth;
+}
+
 bool FServerRoadGraph::FindRoute(const TArray<int32> &Starts, const FVector &Target, float Radius, TArray<int32> &OutPath) const
 {
   OutPath.Reset();
   const int32 GoalLane = FindGoalLane(Target, Radius);
-  const auto IsGoalNode = [&](int32 Node) { return IsGoal(Node, GoalLane, Target, Radius); };
+  // The route goes to the waypoint's own lane: a waypoint in a turn lane
+  // leads into that lane, where the lane beside it within Radius counted as
+  // arriving and the route only changed lanes for the turn itself. Any lane
+  // within Radius when the own lane is out of reach, or only by a detour.
+  const float AnyLane = Search(Starts, Target, Radius, GoalLane, false, OutPath);
+  if (AnyLane < 0.0f || !Nodes.IsValidIndex(GoalLane))
+  {
+    return AnyLane >= 0.0f;
+  }
+  TArray<int32> OwnPath;
+  const float OwnLane = Search(Starts, Target, Radius, GoalLane, true, OwnPath);
+  if (OwnLane >= 0.0f && OwnLane <= AnyLane + RouteOwnLaneDetour)
+  {
+    OutPath = MoveTemp(OwnPath);
+  }
+  return true;
+}
+
+float FServerRoadGraph::Search(const TArray<int32> &Starts, const FVector &Target, float Radius, int32 GoalLane,
+    bool bOwnLane, TArray<int32> &OutPath) const
+{
+  OutPath.Reset();
+  const auto IsGoalNode = [&](int32 Node) {
+    return IsGoal(Node, GoalLane, Target, Radius) && (!bOwnLane || IsInGoalLane(Node, GoalLane));
+  };
   const auto Heuristic = [&](int32 Node) {
     return FMath::Max(RouteDistance2D(Nodes[Node].Location, Target) - Radius, 0.0f);
   };
@@ -419,12 +470,12 @@ bool FServerRoadGraph::FindRoute(const TArray<int32> &Starts, const FVector &Tar
   }
   if (Goal == INDEX_NONE)
   {
-    return false;
+    return -1.0f;
   }
   for (int32 Node = Goal; Node != INDEX_NONE; Node = Parent[Node])
   {
     OutPath.Add(Node);
   }
   Algo::Reverse(OutPath);
-  return true;
+  return Cost[Goal];
 }

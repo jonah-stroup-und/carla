@@ -55,6 +55,14 @@ public:
   /// steps the traffic once.
   void Tick(float DeltaSeconds);
 
+  /// Diagnostics: what holds a traffic car on the last step (its hazard, a
+  /// light or junction queue, no room after a junction); empty if the car is
+  /// not traffic.
+  FString DescribeCar(uint32 Id) const;
+
+  /// The episode's server traffic, if -server-traffic is on.
+  static FServerTraffic *GetActive();
+
 private:
 
   class FImpl;

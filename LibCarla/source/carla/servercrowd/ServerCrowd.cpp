@@ -29,8 +29,84 @@ namespace servercrowd {
     _nav->SetPedestriansCrossFactor(probability);
   }
 
+  void ServerCrowd::RerollCrossing() {
+    _nav->RerollCrossing();
+  }
+
   bool ServerCrowd::GetRandomLocation(geom::Location &location) const {
     return _nav->GetRandomLocation(location);
+  }
+
+  void ServerCrowd::GetWalkerDebug(const geom::Location &centre, float radius, std::vector<WalkerDebug> &out) const {
+    out.clear();
+    if (!_nav) {
+      return;
+    }
+    const float radius_squared = radius * radius;
+    for (const rpc::ActorId id : _walkers) {
+      WalkerDebug walker;
+      walker.id = id;
+      if (!_nav->GetWalkerDebug(id, walker.position, walker.velocity, walker.desired, walker.corners, walker.standing,
+                                walker.area, walker.filter)) {
+        continue;
+      }
+      const float dx = walker.position.x - centre.x;
+      const float dy = walker.position.y - centre.y;
+      if (dx * dx + dy * dy > radius_squared) {
+        continue;
+      }
+      if (const WalkerInfo *info = _nav->GetWalkerManager().GetWalkerInfo(id)) {
+        walker.state = static_cast<int>(info->state);
+        walker.wait_reason = info->wait_reason;
+        walker.wait_light = info->wait_light;
+        for (size_t i = info->currentIndex; i < info->route.size(); ++i) {
+          walker.route.push_back(info->route[i].location);
+          walker.route_stops.push_back(std::holds_alternative<WalkerEventStopAndCheck>(info->route[i].event));
+        }
+      }
+      out.push_back(std::move(walker));
+    }
+  }
+
+  void ServerCrowd::GetNavPolygons(const geom::Location &centre, float radius, std::vector<NavPolygon> &out) const {
+    out.clear();
+    const dtNavMesh *mesh = _nav ? _nav->GetNavMesh() : nullptr;
+    if (mesh == nullptr) {
+      return;
+    }
+    const float radius_squared = radius * radius;
+    for (int t = 0; t < mesh->getMaxTiles(); ++t) {
+      const dtMeshTile *tile = mesh->getTile(t);
+      if (tile == nullptr || tile->header == nullptr) {
+        continue;
+      }
+      // Detour is y up: its (x, z) is CARLA's ground plane (x, y).
+      const dtMeshHeader &header = *tile->header;
+      if (centre.x + radius < header.bmin[0] || centre.x - radius > header.bmax[0] ||
+          centre.y + radius < header.bmin[2] || centre.y - radius > header.bmax[2]) {
+        continue;
+      }
+      for (int p = 0; p < header.polyCount; ++p) {
+        const dtPoly &poly = tile->polys[p];
+        if (poly.getType() != DT_POLYTYPE_GROUND) {
+          continue;
+        }
+        NavPolygon polygon;
+        polygon.area = poly.getArea();
+        bool in_range = false;
+        for (int v = 0; v < poly.vertCount; ++v) {
+          const float *vertex = &tile->verts[poly.verts[v] * 3];
+          const geom::Location corner(vertex[0], vertex[2], vertex[1]);
+          const float dx = corner.x - centre.x;
+          const float dy = corner.y - centre.y;
+          in_range = in_range || dx * dx + dy * dy <= radius_squared;
+          polygon.vertices.push_back(corner);
+        }
+        if (in_range) {
+          out.push_back(std::move(polygon));
+        }
+      }
+    }
   }
 
   bool ServerCrowd::AddWalker(
@@ -69,7 +145,7 @@ namespace servercrowd {
     std::vector<VehicleCollisionInfo> obstacles;
     obstacles.reserve(vehicles.size());
     for (const Vehicle &vehicle : vehicles) {
-      obstacles.push_back(VehicleCollisionInfo{vehicle.id, vehicle.transform, vehicle.bounding_box});
+      obstacles.push_back(VehicleCollisionInfo{vehicle.id, vehicle.transform, vehicle.bounding_box, vehicle.velocity});
     }
     _nav->UpdateVehicles(obstacles);
 

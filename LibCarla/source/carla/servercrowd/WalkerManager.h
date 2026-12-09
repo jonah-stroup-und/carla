@@ -43,6 +43,12 @@ namespace servercrowd {
         unsigned int currentIndex { 0 };
         WalkerState state;
         std::vector<WalkerRoutePoint> route;
+        /// CARLA server crowd: why it last waited at a stop (for diagnostics):
+        /// 0 not waiting, 1 its light is green or amber for the traffic, 2 too
+        /// little time left to cross, 3 a moving vehicle near, 4 a vehicle on
+        /// the crossing
+        int wait_reason { 0 };
+        ActorId wait_light { 0 };
     };
 
   class WalkerManager : private NonCopyable {
@@ -83,9 +89,37 @@ namespace servercrowd {
     /// return the navigation object
     Navigation *GetNavigation() { return _nav; };
 
+    /// a walker's route and state (nullptr if unknown), read only: for debugging
+    const WalkerInfo *GetWalkerInfo(ActorId id) const {
+      auto it = _walkers.find(id);
+      return it == _walkers.end() ? nullptr : &it->second;
+    }
+
     /// return the trafficlight affecting that position
     /// (0 if none)
     ActorId GetTrafficLightAffecting(carla::geom::Location UnrealPos, float max_distance = -1.0f);
+
+    /// the traffic lights of the road a crossing from From to To goes over:
+    /// those stopping traffic near the crossing, driving across it (not
+    /// along it). A walker waits while any of them lets traffic go.
+    std::vector<ActorId> GetTrafficLightsCrossed(carla::geom::Location From, carla::geom::Location To);
+    std::vector<ActorId> GetTrafficLightsCrossed(carla::geom::Location From, carla::geom::Location To, float MaxDistance);
+    void SplitDiagonalCrossings(WalkerInfo &info);
+    void SetWaitReason(ActorId id, int reason, ActorId light) {
+        auto it = _walkers.find(id);
+        if (it != _walkers.end()) {
+            it->second.wait_reason = reason;
+            it->second.wait_light = light;
+        }
+    }
+    /// Splits the crossing the walker is about to start, if it cuts
+    /// diagonally across a junction with lights, at the kerb corner; true if
+    /// it did.
+    bool SplitDiagonalCrossing(ActorId id, carla::geom::Location from);
+    bool SplitDiagonalLeg(WalkerInfo &info, size_t k, carla::geom::Location from);
+
+    /// seconds left to cross the road a traffic light stops (CrowdWorld)
+    float GetCrossingTimeLeft(ActorId traffic_light);
 
     /// state of a traffic light returned by GetTrafficLightAffecting
     carla::rpc::TrafficLightState GetTrafficLightState(ActorId traffic_light);
@@ -97,7 +131,12 @@ namespace servercrowd {
     EventResult ExecuteEvent(ActorId id, WalkerInfo &info, double delta);
 
     std::unordered_map<ActorId, WalkerInfo> _walkers;
-    std::vector<std::pair<ActorId, carla::geom::Location>> _traffic_lights;
+    struct TrafficLightStop {
+      ActorId id;
+      carla::geom::Location location;
+      carla::geom::Vector3D direction;
+    };
+    std::vector<TrafficLightStop> _traffic_lights;
     Navigation *_nav { nullptr };
     CrowdWorld *_world { nullptr };
     bool _traffic_lights_loaded { false };

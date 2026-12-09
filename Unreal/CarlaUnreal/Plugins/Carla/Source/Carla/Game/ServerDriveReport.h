@@ -112,9 +112,23 @@ public:
   TArray<FViolation> GetViolationDetailsSince(int32 First) const;
 
   /// The limit on the road the car is on, km/h, snapped to the nearest
-  /// 5 mph (CARLA's 30/40/60/90 km/h become 20/25/35/55 mph); -1 when the
-  /// road has none. Speeding is judged against this limit.
+  /// 5 mph (CARLA's 30/40/60/90 km/h become 20/25/35/55 mph, plus
+  /// carla.SpeedLimitOffsetMph); -1 when the road has none. This is the
+  /// posted limit; speeding is judged against it, except that after a drop
+  /// the judged limit comes down gradually (carla.SpeedLimitDropDecel).
   float GetSpeedLimitKmh() const { return SpeedLimitKmh(); }
+
+  /// Violations count only while this is on (a mission under way, from its
+  /// start to its end); outside it they are not recorded. Information rows
+  /// (mission started, waypoint reached...) are always.
+  void SetScoring(bool bOn) { bScoring = bOn; }
+  bool IsScoring() const { return bScoring; }
+
+  /// A solid lane line is under the car (for the wheel's rumble strip).
+  bool IsOnSolidLine() const { return bOnSolidLine; }
+
+  /// The mph a limit of LimitKmh is posted as: snapped to the nearest 5.
+  static float PostedMph(float LimitKmh);
 
   /// km/h in one mph.
   static constexpr float KmhPerMph = 1.609344f;
@@ -153,6 +167,12 @@ private:
   void Add(FEvent Event);
 
   void CloseContacts(bool bAll);
+  void UpdateJudgedLimit(double Now);
+public:
+  /// The car was put somewhere: its new limit holds at once, with no easing
+  /// down from the old one.
+  void ForgetLimitDrop() { LastPostedKmh = -1.0f; DropFromKmh = -1.0f; }
+private:
   void TrackSpeeding(bool bFinish);
   void TrackLaneMarkings();
   void TrackTrafficLight();
@@ -180,16 +200,34 @@ private:
   float ImpactSum = 0.0f;        // N s, since TakeImpact
   float ImpactSideSum = 0.0f;    // impulse x side
 
+  /// The limit speeding is judged against (km/h, -1 none): the posted one,
+  /// except that a drop is eased in from the old limit at a braking rate.
+  float JudgedLimitKmh = -1.0f;
+  float LastPostedKmh = -1.0f;
+  float DropFromKmh = -1.0f;
+  double DropTime = 0.0;
+
   bool bSpeeding = false;
   FEvent SpeedingEvent;
   double SpeedingStart = 0.0;
+  /// The moment furthest over the judged limit: the speed, the judged limit
+  /// and the posted limit then.
   float SpeedingPeak = 0.0f;
+  float SpeedingPeakLimit = 0.0f;
+  float SpeedingPeakPosted = 0.0f;
+  FString SpeedingDetails(double Duration) const;
 
   bool bHaveCorners = false;
   FVector Corners[4];
   double LastSolidCrossing = -100.0;
   double LastBrokenCrossing = -100.0;
   double LastSignalledLaneChange = -1.0;
+  /// A solid line under the car (across its front or rear), since when, and
+  /// whether this time has been counted.
+  bool bScoring = false;
+  bool bOnSolidLine = false;
+  bool bSolidLineCounted = false;
+  double SolidLineSince = 0.0;
 
   TWeakObjectPtr<ATrafficLightBase> TrafficLight;
   /// Left this light's trigger box on red: running it if the car enters the

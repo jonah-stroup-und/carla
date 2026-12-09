@@ -9,7 +9,8 @@
     "Ran red light": 50,
     "Crossed solid line": 20,
     "Speeding": 10,
-    "Lane change without signal": 0
+    "Lane change without signal": 5,
+    "Lane change with wrong signal": 5
   },
   "waypoints": [
     [-69.71, -68.72, -0.02],

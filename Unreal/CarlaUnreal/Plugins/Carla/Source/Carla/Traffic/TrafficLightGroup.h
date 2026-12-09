@@ -45,6 +45,15 @@ public:
   UFUNCTION(Category = "Traffic Group", BlueprintCallable)
   void AddController(UTrafficLightController* Controller);
 
+  /// Drops Controller from the cycle (e.g. once another has taken its lights).
+  void RemoveController(UTrafficLightController* Controller);
+
+  /// The controller whose cycle is running.
+  UTrafficLightController* GetCurrentController() const
+  {
+    return Controllers.IsValidIndex(CurrentController) ? Controllers[CurrentController].Get() : nullptr;
+  }
+
   /// Makes Controller (one of the group's) the current one and starts its
   /// cycle: its lights go green, and the group cycles on from it.
   void StartController(UTrafficLightController* Controller);

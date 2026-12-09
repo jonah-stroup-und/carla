@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <string>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -65,6 +66,17 @@ namespace servertraffic {
 
     /// Per-vehicle and global behaviour, as on the client Traffic Manager.
     Parameters &GetParameters() { return parameters; }
+
+    /// What held a registered vehicle on the last Step(), for diagnostics:
+    /// false if it is not registered. @a hazard_id is the actor it yields to
+    /// (0: none), @a hazard_is_walker its kind, @a margin the room left (m),
+    /// @a light_hazard whether a traffic light stops it.
+    bool GetHazard(ActorId id, ActorId &hazard_id, bool &hazard_is_walker, float &margin, bool &light_hazard) const;
+
+    /// Diagnostics: why a light hazard holds it (a red light, or a
+    /// non-signalised junction's queue) and whether it waits for room after
+    /// a junction.
+    std::string DescribeHold(ActorId id) const;
 
   private:
 

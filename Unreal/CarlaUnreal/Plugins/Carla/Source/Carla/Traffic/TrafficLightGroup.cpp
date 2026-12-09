@@ -106,6 +106,12 @@ void ATrafficLightGroup::StartController(UTrafficLightController* Controller)
   }
 }
 
+void ATrafficLightGroup::RemoveController(UTrafficLightController* Controller)
+{
+  Controllers.Remove(Controller);
+  CurrentController = Controllers.Num() > 0 ? CurrentController % Controllers.Num() : 0;
+}
+
 void ATrafficLightGroup::AddController(UTrafficLightController* Controller)
 {
   Controllers.Add(Controller);

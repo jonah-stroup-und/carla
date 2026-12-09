@@ -5,6 +5,7 @@
 // For a copy, see <https://opensource.org/licenses/MIT>.
 
 #include "Carla/Game/ServerPlayer.h"
+#include "Carla/Game/ServerConsoleDefaults.h"
 #include "Carla.h"
 
 #include "Carla/Actor/ActorDefinition.h"
@@ -19,21 +20,27 @@
 #include "Carla/Game/ServerMirrors.h"
 #include "Carla/Game/ServerMission.h"
 #include "Carla/Game/ServerPillars.h"
+#include "Carla/Game/ServerSpeedSigns.h"
+#include "Carla/Game/ServerLightPhases.h"
 #include "Carla/Game/ServerWheel.h"
 #include "Carla/Game/ServerForceFeedback.h"
 #include "Carla/Game/ServerCarSound.h"
 #include "Carla/Vehicle/CarlaWheeledVehicle.h"
 #include "Carla/Vehicle/VehicleControl.h"
 #include "Carla/Vehicle/VehicleInputPriority.h"
+#include "Carla/Walker/ServerWalkers.h"
 
 #include <util/ue-header-guard-begin.h>
+#include "GameFramework/WorldSettings.h"
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Components/PrimitiveComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Debug/DebugDrawService.h"
+#include "DrawDebugHelpers.h"
 #include "Engine/Canvas.h"
 #include "CanvasItem.h"
 #include "TextureResource.h"
@@ -63,6 +70,13 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogCarlaServerPlayer, Log, All);
 
+static TAutoConsoleVariable<float> CVarDriverExposureEV(
+    TEXT("carla.DriverExposureEV"), 11.0f,
+    TEXT("The -server-player driver's cameras' fixed exposure (EV100; higher is darker). 0: the map's auto exposure."));
+static TAutoConsoleVariable<float> CVarNavOverlayRadius(
+    TEXT("carla.NavOverlayRadius"), 60.0f,
+    TEXT("The pedestrian navmesh overlay (F7) shows the navmesh this far around the car (m)."));
+
 // =============================================================================
 // -- Settings -----------------------------------------------------------------
 // =============================================================================
@@ -72,6 +86,9 @@ FServerPlayerSettings FServerPlayerSettings::FromCommandLine()
   FServerPlayerSettings Settings;
   const TCHAR *CommandLine = FCommandLine::Get();
   Settings.bEnabled = FParse::Param(CommandLine, TEXT("server-player"));
+  Settings.bObserve = FParse::Param(CommandLine, TEXT("server-observe"));
+  FParse::Value(CommandLine, TEXT("-server-speed="), Settings.TimeDilation);
+  Settings.TimeDilation = FMath::Clamp(Settings.TimeDilation, 0.1f, 10.0f);
   FParse::Value(CommandLine, TEXT("-server-player-vehicle="), Settings.Filter);
   FParse::Value(CommandLine, TEXT("-server-player-seed="), Settings.Seed);
   FParse::Value(CommandLine, TEXT("-server-player-camera="), Settings.Camera);
@@ -192,6 +209,8 @@ namespace
   }
 }
 
+static void SetObserverCentre(const FVector &Centre);
+
 class FServerPlayer::FImpl
 {
 public:
@@ -265,10 +284,65 @@ public:
     {
       return;
     }
+    // The frame rate and the game's pace in the log every 10 s of real time.
+    {
+      const double Wall = FPlatformTime::Seconds();
+      ++PerfFrames;
+      PerfGameSeconds += DeltaSeconds;
+      if (PerfStart == 0.0)
+      {
+        PerfStart = Wall;
+        PerfFrames = 0;
+        PerfGameSeconds = 0.0;
+      }
+      else if (Wall - PerfStart >= 10.0)
+      {
+        UE_LOG(LogCarlaServerPlayer, Log, TEXT("Server player: %.1f fps, game time x%.2f of real time"),
+            PerfFrames / (Wall - PerfStart), PerfGameSeconds / (Wall - PerfStart));
+        PerfStart = Wall;
+        PerfFrames = 0;
+        PerfGameSeconds = 0.0;
+      }
+    }
     APlayerController *Controller = UGameplayStatics::GetPlayerController(Episode.GetWorld(), 0);
     if (Controller == nullptr)
     {
       return; // not yet: retry next frame
+    }
+    if (Settings.TimeDilation != 1.0f && Episode.GetWorld() != nullptr && Episode.GetWorld()->GetWorldSettings() != nullptr &&
+        Episode.GetWorld()->GetWorldSettings()->TimeDilation != Settings.TimeDilation)
+    {
+      AWorldSettings *WorldSettings = Episode.GetWorld()->GetWorldSettings();
+      WorldSettings->SetTimeDilation(Settings.TimeDilation);
+      // A frame counts for at most 50 ms of real time (0.1 s of game at
+      // x2): a long frame (loading) made a long step, whose physics took
+      // long again, and the game never got out of it (about 1 fps).
+      WorldSettings->MaxUndilatedFrameTime = 0.05f;
+      UE_LOG(LogCarlaServerPlayer, Log, TEXT("Server player: game speed x%.1f"), Settings.TimeDilation);
+    }
+    if (Settings.bObserve)
+    {
+      // No car: the planner's map, watching the traffic and walkers.
+      if (!Mission)
+      {
+        PairOpposingTrafficLights(*Episode.GetWorld());
+        Mission = MakeUnique<FServerMission>(Episode);
+        ShowPostedSpeedSigns(*Episode.GetWorld());
+        UE_LOG(LogCarlaServerPlayer, Log, TEXT("Server player: observing (no car), map open"));
+      }
+      if (!Mission->IsPlanning())
+      {
+        Mission->BeginObserving(*Controller);
+      }
+      Mission->TickObserver(*Controller, DeltaSeconds);
+      // The bubble stays where the map first looks (the mission's start, in
+      // the city), not where it is panned to.
+      FVector Centre;
+      if (!FServerPlayer::GetObserverCentre(Centre))
+      {
+        SetObserverCentre(Mission->GetPlannerFocus());
+      }
+      return;
     }
     Wheel->Poll();
     if (!Vehicle.IsValid())
@@ -293,6 +367,7 @@ public:
       bPlacedAtStart = false;
       Mirrors = MakeUnique<FServerMirrors>(*Vehicle, BlueprintId);
       SwapMesh(Mirrors->GetMesh());
+      HideBodyGlass(*Vehicle);
       BlindSpot = MakeUnique<FServerBlindSpot>(*Vehicle, BoundsOrigin, BoundsExtent, GetEyeLocation().X, Settings.BlindSpot);
       BlindSpot->SetTest(Settings.bWarningTest);
       Pillars = MakeUnique<FServerPillars>(*Vehicle, BlueprintId, Settings.Pillars);
@@ -309,7 +384,9 @@ public:
 
     if (!Mission)
     {
+      PairOpposingTrafficLights(*Episode.GetWorld()); // before the mission's events take lights over
       Mission = MakeUnique<FServerMission>(Episode);
+      ShowPostedSpeedSigns(*Episode.GetWorld()); // the mph the car is held to, on every sign
     }
     // M: the mission planner (a top-down map), and back to driving.
     if (Pressed(*Controller, EKeys::M, bMissionKeyDown) | Wheel->WasPressed(EServerWheelAction::Mission))
@@ -341,7 +418,20 @@ public:
         PlaceCar(*Vehicle, Start);
       }
       Mission->Restart();
-      Report->AddInfo(TEXT("Mission restarted"), FString(), nullptr);
+      Report->AddInfo(Mission->IsActive() ? TEXT("Mission restarted") : TEXT("Back to the start (free drive)"), FString(), nullptr);
+    }
+    // N: the mission on (from the top, the car at its start) or off (free
+    // drive, to get used to the car).
+    if (Pressed(*Controller, EKeys::N, bMissionToggleKeyDown) && !bPlanning)
+    {
+      const bool bOn = !Mission->IsActive();
+      FTransform Start;
+      if (bOn && Mission->GetStart(Start))
+      {
+        PlaceCar(*Vehicle, Start);
+      }
+      Mission->SetActive(bOn);
+      Report->AddInfo(bOn ? TEXT("Mission on") : TEXT("Mission off (free drive)"), FString(), nullptr);
     }
     if (CheckQuit(*Controller))
     {
@@ -363,6 +453,29 @@ public:
     {
       Upscaler = static_cast<EUpscaler>((static_cast<uint8>(Upscaler) + 1) % static_cast<uint8>(EUpscaler::Count));
       ApplyUpscaler();
+    }
+    // F6: the keys line at the top of the screen, on and off.
+    if (Pressed(*Controller, EKeys::F6, bKeysHudKeyDown))
+    {
+      bShowKeysHud = !bShowKeysHud;
+      UE_LOG(LogCarlaServerPlayer, Log, TEXT("Server player: keys HUD %s"), bShowKeysHud ? TEXT("on") : TEXT("off"));
+    }
+    // F7 cycles: the navmesh, the walkers' paths, both, off.
+    if (Pressed(*Controller, EKeys::F7, bNavOverlayKeyDown))
+    {
+      NavOverlayMode = (NavOverlayMode + 1) % 4;
+      NextNavOverlayDraw = 0.0;
+      NavOverlayPolygons.Reset();
+      static const TCHAR *ModeNames[] = {TEXT("off"), TEXT("navmesh"), TEXT("walker paths"), TEXT("navmesh and walker paths")};
+      UE_LOG(LogCarlaServerPlayer, Log, TEXT("Server player: pedestrian overlay %s"), ModeNames[NavOverlayMode]);
+    }
+    if (NavOverlayMode == 1 || NavOverlayMode == 3)
+    {
+      DrawNavOverlay(*Vehicle);
+    }
+    if (NavOverlayMode == 2 || NavOverlayMode == 3)
+    {
+      DrawWalkerPaths(*Vehicle);
     }
     if (bPlanning)
     {
@@ -395,6 +508,7 @@ public:
     }
     if (ForceFeedback)
     {
+      ForceFeedback->SetOnRumbleStrip(Report->IsOnSolidLine());
       ForceFeedback->Tick(DeltaSeconds, Vehicle->GetVehicleForwardSpeed() * 0.01f, !bPlanning);
     }
     Mission->Tick(*Controller, *Vehicle, *Report, Pillars.Get(), DeltaSeconds);
@@ -557,6 +671,7 @@ private:
     UCameraComponent *NewCamera = NewObject<UCameraComponent>(Car, TEXT("ServerPlayerCamera"));
     NewCamera->SetupAttachment(NewArm, USpringArmComponent::SocketName);
     NewCamera->FieldOfView = 90.0f;
+    LockExposure(*NewCamera);
     if (bSurroundReady)
     {
       ApplySurroundLens(*NewCamera, SurroundFovs[SurroundCentre]);
@@ -680,10 +795,33 @@ private:
     return true;
   }
 
+  /// The driver's cameras expose for the road, at a fixed EV100
+  /// (carla.DriverExposureEV, 0 leaves the map's auto exposure): auto
+  /// exposure from inside the car, half of whose view is the dark cabin,
+  /// brightens the picture until the road and sky are blown out.
+  static void LockExposure(UCameraComponent &Lens)
+  {
+    const float Ev = CVarDriverExposureEV.GetValueOnGameThread();
+    FPostProcessSettings &Post = Lens.PostProcessSettings;
+    Post.bOverride_AutoExposureMethod = Ev > 0.0f;
+    Post.AutoExposureMethod = EAutoExposureMethod::AEM_Histogram;
+    Post.bOverride_AutoExposureMinBrightness = Ev > 0.0f;
+    Post.AutoExposureMinBrightness = Ev;
+    Post.bOverride_AutoExposureMaxBrightness = Ev > 0.0f;
+    Post.AutoExposureMaxBrightness = Ev;
+    Post.bOverride_AutoExposureBias = Ev > 0.0f;
+    Post.AutoExposureBias = 0.0f;
+    // No motion blur on the driver's screens, whatever the map's post process says.
+    Post.bOverride_MotionBlurAmount = true;
+    Post.MotionBlurAmount = 0.0f;
+    Lens.PostProcessBlendWeight = 1.0f;
+  }
+
   /// The field of view is horizontal across the camera's own view, whatever
   /// the project's aspect-ratio axis constraint.
   static void ApplySurroundLens(UCameraComponent &Lens, float Fov)
   {
+    LockExposure(Lens);
     Lens.SetFieldOfView(Fov);
     Lens.SetConstraintAspectRatio(false);
     Lens.bOverrideAspectRatioAxisConstraint = true;
@@ -827,6 +965,25 @@ private:
 
   /// Swaps the car's skeletal mesh for the config's "mesh" (e.g. one without
   /// the front headrests), keeping its materials.
+  /// Takes the glass out of the windshield (and rear window): CARLA's car
+  /// glass is static meshes, SM_Glass_* for those and Glass_door* for the
+  /// doors. The windshield is seen at a glancing angle from the driver's
+  /// seat, where its reflections haze the view of the road.
+  void HideBodyGlass(ACarlaWheeledVehicle &Car)
+  {
+    TArray<UStaticMeshComponent *> Parts;
+    Car.GetComponents<UStaticMeshComponent>(Parts);
+    for (UStaticMeshComponent *Part : Parts)
+    {
+      const FString Name = Part->GetName();
+      if (Name.StartsWith(TEXT("SM_Glass"), ESearchCase::IgnoreCase))
+      {
+        Part->SetVisibility(false);
+        UE_LOG(LogCarlaServerPlayer, Log, TEXT("Server player: windshield glass %s hidden"), *Name);
+      }
+    }
+  }
+
   void SwapMesh(const FString &Path)
   {
     ACarlaWheeledVehicle *Car = Vehicle.Get();
@@ -872,6 +1029,124 @@ private:
     Spectator->SetActorLocationAndRotation(
         Controller.PlayerCameraManager->GetCameraLocation(),
         Controller.PlayerCameraManager->GetCameraRotation());
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pedestrian navmesh overlay (F7)
+  // ---------------------------------------------------------------------------
+
+  /// The polygons the pedestrians path on, around the car, outlined a little
+  /// over the ground and coloured by area: sidewalk green, crosswalk yellow,
+  /// road (crossing off a crosswalk) red, grass blue, blocked grey. Fetched
+  /// twice a second as the car moves, drawn once every frame (overlapping
+  /// copies with lifetimes flashed, and a translucent fill on the ground
+  /// flickered).
+  void DrawNavOverlay(const ACarlaWheeledVehicle &Car)
+  {
+    UWorld *World = Car.GetWorld();
+    FServerWalkers *Walkers = FServerWalkers::GetActive();
+    if (World == nullptr || Walkers == nullptr)
+    {
+      return;
+    }
+    const double Now = FPlatformTime::Seconds();
+    if (Now >= NextNavOverlayDraw)
+    {
+      NextNavOverlayDraw = Now + 0.5;
+      const float RadiusCm = FMath::Max(CVarNavOverlayRadius.GetValueOnGameThread(), 5.0f) * 100.0f;
+      Walkers->GetNavPolygons(Car.GetActorLocation(), RadiusCm, NavOverlayPolygons);
+    }
+
+    static const FColor AreaColors[] = {
+        FColor(128, 128, 128), // blocked
+        FColor(40, 220, 60),   // sidewalk
+        FColor(255, 220, 0),   // crosswalk
+        FColor(255, 50, 40),   // road
+        FColor(40, 140, 255),  // grass
+    };
+    constexpr int32 AreaCount = UE_ARRAY_COUNT(AreaColors);
+    // High enough not to dip into the ground between the navmesh's corners
+    // (the mesh only follows the ground roughly).
+    const FVector Lift(0.0f, 0.0f, 20.0f);
+    for (const FServerWalkers::FNavPolygon &Polygon : NavOverlayPolygons)
+    {
+      const FColor Color = AreaColors[FMath::Min<int32>(Polygon.Area, AreaCount - 1)];
+      const int32 Count = Polygon.Corners.Num();
+      for (int32 Index = 0; Count >= 3 && Index < Count; ++Index)
+      {
+        // One frame's lifetime: drawn afresh every frame.
+        DrawDebugLine(World, Polygon.Corners[Index] + Lift, Polygon.Corners[(Index + 1) % Count] + Lift,
+            Color, false, -1.0f, SDPG_World, 4.0f);
+      }
+    }
+  }
+
+  /// Every walker near the car, drawn every frame:
+  ///   - its route ahead (cyan, at most 25 points), orange posts where it
+  ///     will stop to check for lights and cars before crossing;
+  ///   - the local path it steers along to its next route point (magenta);
+  ///   - an arrow where its path asks it to go (green) and one where it is
+  ///     going (red): where they disagree, collision avoidance is steering;
+  ///   - a ring its size (the crowd's 0.3 m radius): white walking, yellow
+  ///     waiting at a kerb, grey idle or stopped. Rings overlapping are
+  ///     walkers inside each other.
+  void DrawWalkerPaths(const ACarlaWheeledVehicle &Car)
+  {
+    UWorld *World = Car.GetWorld();
+    FServerWalkers *Walkers = FServerWalkers::GetActive();
+    if (World == nullptr || Walkers == nullptr)
+    {
+      return;
+    }
+    const float RadiusCm = FMath::Max(CVarNavOverlayRadius.GetValueOnGameThread(), 5.0f) * 100.0f;
+    TArray<FServerWalkers::FWalkerDebug> Debug;
+    Walkers->GetWalkerDebug(Car.GetActorLocation(), RadiusCm, Debug);
+
+    const FVector Lift(0.0f, 0.0f, 25.0f);     // paths, over the navmesh overlay
+    const FVector Chest(0.0f, 0.0f, 100.0f);   // arrows
+    constexpr float ArrowSeconds = 1.0f;       // an arrow is where it would be in 1 s
+    constexpr int32 MaxRoutePoints = 25;
+    const FColor RouteColor(0, 220, 255);
+    const FColor SteerColor(255, 0, 220);
+    const FColor StopColor(255, 140, 0);
+    for (const FServerWalkers::FWalkerDebug &Walker : Debug)
+    {
+      // Route: from where it is, through the points ahead.
+      FVector From = Walker.Location;
+      const int32 Points = FMath::Min(Walker.Route.Num(), MaxRoutePoints);
+      for (int32 Index = 0; Index < Points; ++Index)
+      {
+        const FVector &To = Walker.Route[Index];
+        DrawDebugLine(World, From + Lift, To + Lift, RouteColor, false, -1.0f, SDPG_World, 2.0f);
+        if (Walker.RouteStops[Index])
+        {
+          DrawDebugLine(World, To, To + FVector(0.0f, 0.0f, 180.0f), StopColor, false, -1.0f, SDPG_World, 6.0f);
+        }
+        From = To;
+      }
+      // The local path it steers along.
+      From = Walker.Location;
+      for (const FVector &Corner : Walker.Corners)
+      {
+        DrawDebugLine(World, From + Lift * 1.2f, Corner + Lift * 1.2f, SteerColor, false, -1.0f, SDPG_World, 4.0f);
+        From = Corner;
+      }
+      // Wants to go / goes.
+      const FVector Base = Walker.Location + Chest;
+      if (!Walker.Desired.IsNearlyZero(1.0f))
+      {
+        DrawDebugDirectionalArrow(World, Base, Base + Walker.Desired * ArrowSeconds, 25.0f, FColor::Green, false, -1.0f, SDPG_World, 3.0f);
+      }
+      if (!Walker.Velocity.IsNearlyZero(1.0f))
+      {
+        DrawDebugDirectionalArrow(World, Base, Base + Walker.Velocity * ArrowSeconds, 25.0f, FColor::Red, false, -1.0f, SDPG_World, 3.0f);
+      }
+      // Its size and state.
+      const FColor Ring = Walker.bStanding || Walker.State == 2 ? FColor::Yellow :
+          (Walker.State == 1 ? FColor::White : FColor(140, 140, 140));
+      DrawDebugCircle(World, Walker.Location + FVector(0.0f, 0.0f, 10.0f), 30.0f, 24, Ring, false, -1.0f, SDPG_World, 3.0f,
+          FVector(1.0f, 0.0f, 0.0f), FVector(0.0f, 1.0f, 0.0f), false);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1147,6 +1422,12 @@ private:
     }
     bReverse = false;
     Steer = 0.0f;
+    // The limit of the road it is on now, not of where it was.
+    UpdateSpeedLimitFromRoad(Car);
+    if (Report)
+    {
+      Report->ForgetLimitDrop();
+    }
   }
 
   void ResetUpright(ACarlaWheeledVehicle &Car)
@@ -1186,17 +1467,42 @@ private:
     HudBlinkerLit[1] = Blinker && Blinker->IsRightLit();
     const FVehicleLightState Lights = Vehicle->GetVehicleLightState();
     const TCHAR *SignalText = Lights.LeftBlinker ? TEXT("<< ") : (Lights.RightBlinker ? TEXT(" >>") : TEXT(" - "));
-    HudText = FString::Printf(TEXT("gear %s%s [Q]    signal %s [Z/X]    camera: %s [C]    blind spot: %s [B]    A-pillars: %s [P]    reset [Backspace]    quit [Esc]    violations: %d"),
+    HudText = FString::Printf(TEXT("gear %s%s [Q]    signal %s [Z/X]    camera: %s [C]    blind spot: %s [B]    A-pillars: %s [P]    reset [Backspace]    quit [Esc]    hide keys [F6]"),
             bReverse ? TEXT("R") : TEXT("D"),
             bRefused ? TEXT(" (stop to shift)") : TEXT(""), SignalText, CameraModeName(CameraMode),
-            GetServerWarningModeName(Settings.BlindSpot), GetServerWarningModeName(Settings.Pillars),
-            Report ? Report->GetViolationCount() : 0);
+            GetServerWarningModeName(Settings.BlindSpot), GetServerWarningModeName(Settings.Pillars));
     if (Wheel && Wheel->IsConnected())
     {
       // The last control pressed, to map buttons in Config/ServerWheel.json.
       const FString Last = Wheel->GetLastPressed();
       HudText += FString::Printf(TEXT("    wheel%s%s%s"), ForceFeedback && ForceFeedback->IsActive() ? TEXT(" (FFB)") : TEXT(""),
           Last.IsEmpty() ? TEXT("") : TEXT(": "), *Last);
+    }
+    if (NavOverlayMode != 0 && FServerWalkers::GetActive() == nullptr)
+    {
+      HudText += TEXT("    pedestrian overlay [F7]: no -server-walkers, nothing to show");
+    }
+    else
+    {
+      if (NavOverlayMode == 1 || NavOverlayMode == 3)
+      {
+        HudText += TEXT("    navmesh [F7]: green sidewalk, yellow crosswalk, red road, blue grass");
+      }
+      if (NavOverlayMode == 2 || NavOverlayMode == 3)
+      {
+        HudText += TEXT("    walker paths [F7]: cyan route (orange posts: stops to check), magenta steering path, "
+            "green arrow wants to go, red arrow goes, ring: white walking, yellow waiting, grey idle");
+        FServerWalkers::FWalkerStats WalkerStats;
+        if (FServerWalkers::GetActive()->GetStats(WalkerStats))
+        {
+          HudText += FString::Printf(TEXT("    walkers: %d walking, %d stuck, %d pairs touching"),
+              WalkerStats.Walking, WalkerStats.Stuck, WalkerStats.Touching);
+        }
+      }
+    }
+    if (!bShowKeysHud)
+    {
+      HudText.Reset(); // F6 hid the keys line
     }
     // Outside the car the mirrors are not in view: the indicators go on the HUD.
     BlindSpotHud[0] = CameraMode != ECameraMode::Interior && BlindSpot ? BlindSpot->GetIndicator(FServerBlindSpot::Left) : 0.0f;
@@ -1346,7 +1652,7 @@ private:
       Canvas->StrLen(GEngine->GetMediumFont(), HudText, LineWidth, LineHeight);
       MissionY += LineHeight * 1.3f + 6.0f;
     }
-    if (Mission && Vehicle.IsValid())
+    if (Mission && (Vehicle.IsValid() || Settings.bObserve))
     {
       Mission->Draw(*Canvas, ViewWidth, MissionY);
     }
@@ -1489,6 +1795,7 @@ private:
   bool bPlacedAtStart = false;
   bool bMissionKeyDown = false;
   bool bRestartKeyDown = false;
+  bool bMissionToggleKeyDown = false;
   TUniquePtr<FServerMirrors> Mirrors;
   TUniquePtr<FServerBlindSpot> BlindSpot;
   bool bBlindSpotKeyDown = false;
@@ -1509,11 +1816,21 @@ private:
   bool bSignalTurned = false;
   EUpscaler Upscaler = EUpscaler::Tsr;
   bool bUpscalerKeyDown = false;
+  bool bNavOverlayKeyDown = false;
+  bool bKeysHudKeyDown = false;
+  bool bShowKeysHud = true;
+  /// F7: 0 off, 1 the navmesh, 2 the walkers' paths, 3 both.
+  int32 NavOverlayMode = 0;
+  double NextNavOverlayDraw = 0.0;
+  TArray<FServerWalkers::FNavPolygon> NavOverlayPolygons;
   FDelegateHandle FpsDrawHandle;
   FString HudText;
   FColor HudColor = FColor::White;
   /// The speedometer; -1 hides it (the mission planner is open).
   float HudSpeedMph = -1.0f;
+  double PerfStart = 0.0;
+  int32 PerfFrames = 0;
+  double PerfGameSeconds = 0.0;
   float HudLimitMph = -1.0f;
   /// The left and right turn-signal indicators, lit this frame.
   bool HudBlinkerLit[2] = {false, false};
@@ -1534,9 +1851,30 @@ private:
 };
 
 FServerPlayer::FServerPlayer(UCarlaEpisode &Episode, const FServerPlayerSettings &Settings)
-  : Impl(std::make_unique<FImpl>(Episode, Settings)) {}
+  : Impl(std::make_unique<FImpl>(Episode, Settings))
+{
+  FServerConsoleDefaults::Install();
+}
 
 FServerPlayer::~FServerPlayer() = default;
+
+namespace
+{
+  bool bHasObserverCentre = false;
+  FVector ObserverCentre = FVector::ZeroVector;
+}
+
+static void SetObserverCentre(const FVector &Centre)
+{
+  bHasObserverCentre = true;
+  ObserverCentre = Centre;
+}
+
+bool FServerPlayer::GetObserverCentre(FVector &OutCentre)
+{
+  OutCentre = ObserverCentre;
+  return bHasObserverCentre;
+}
 
 void FServerPlayer::Tick(float DeltaSeconds)
 {

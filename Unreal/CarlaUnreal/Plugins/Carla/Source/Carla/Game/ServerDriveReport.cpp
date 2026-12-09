@@ -38,6 +38,18 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogCarlaDriveReport, Log, All);
 
+static TAutoConsoleVariable<float> CVarSpeedLimitDropDecel(
+    TEXT("carla.SpeedLimitDropDecel"), 2.0f,
+    TEXT("When the speed limit drops, the limit speeding is judged against comes down from the old one at this ")
+    TEXT("rate (m/s^2, a comfortable braking rate), so slowing after the sign is not speeding. 0: at once."));
+static TAutoConsoleVariable<float> CVarSpeedLimitDropDelay(
+    TEXT("carla.SpeedLimitDropDelay"), 1.0f,
+    TEXT("Seconds after a speed limit drop before the judged limit starts coming down (time to react)."));
+static TAutoConsoleVariable<float> CVarSolidLineGrace(
+    TEXT("carla.SolidLineGraceSeconds"), 1.0f,
+    TEXT("How long the car may be over a solid line before it counts as crossing it (s). The wheel rumbles ")
+    TEXT("from the moment it is over one."));
+
 namespace
 {
   /// Both files are rewritten this often (wall-clock seconds) while driving.
@@ -90,6 +102,95 @@ namespace
   {
     return Type == LaneMarkingType::Broken || Type == LaneMarkingType::BrokenBroken ||
         Type == LaneMarkingType::BottsDots;
+  }
+
+  /// The lane markings a point moving From -> To crosses, worked out from
+  /// where the lanes lie. CARLA's LaneCrossingCalculator (the lane invasion
+  /// sensor's) picks the side crossed from the start lane's driving
+  /// direction, which is backwards for a corner coming back from the
+  /// oncoming lane: back over a dashed centre line it reports the oncoming
+  /// lane's far edge line, solid. Like it, nothing in junctions or across
+  /// roads or lane sections.
+  std::vector<carla::road::element::LaneMarking> CrossedMarkings(
+      const carla::road::Map &Map, const carla::geom::Location &From, const carla::geom::Location &To)
+  {
+    using carla::road::Lane;
+    using carla::road::element::LaneMarking;
+    using carla::road::element::Waypoint;
+    constexpr int32_t Flags =
+        static_cast<int32_t>(Lane::LaneType::Driving) | static_cast<int32_t>(Lane::LaneType::Bidirectional) |
+        static_cast<int32_t>(Lane::LaneType::Biking) | static_cast<int32_t>(Lane::LaneType::Parking);
+    std::vector<LaneMarking> Result;
+    const auto W0 = Map.GetClosestWaypointOnRoad(From, Flags);
+    const auto W1 = Map.GetClosestWaypointOnRoad(To, Flags);
+    if (!W0.has_value() || !W1.has_value() || W0->road_id != W1->road_id || W0->section_id != W1->section_id ||
+        Map.IsJunction(W0->road_id))
+    {
+      return Result;
+    }
+    const bool bOff0 = !Map.GetWaypoint(From, Flags).has_value();
+    const bool bOff1 = !Map.GetWaypoint(To, Flags).has_value();
+    if (bOff0 && bOff1)
+    {
+      return Result;
+    }
+    // A lane's road mark is its outer edge (GetMarkRecord's first); its inner
+    // edge is its inner neighbour's, or the centre line (second).
+    auto Edge = [&Map, &W0, &Result](carla::road::LaneId LaneId, bool bOuter)
+    {
+      Waypoint Lane = *W0;
+      Lane.lane_id = LaneId;
+      const auto Marks = Map.GetMarkRecord(Lane);
+      const auto *Mark = bOuter ? Marks.first : Marks.second;
+      if (Mark != nullptr)
+      {
+        Result.emplace_back(*Mark);
+      }
+    };
+    // Lane to lane: every edge between them, across the road (ids fall from
+    // left to right, with no lane 0).
+    const carla::road::LaneId A = W0->lane_id;
+    const carla::road::LaneId B = W1->lane_id;
+    if (A != B)
+    {
+      const int Step = B < A ? -1 : 1;
+      for (carla::road::LaneId Id = A; Id != B;)
+      {
+        carla::road::LaneId Next = Id + Step;
+        if (Next == 0)
+        {
+          Next += Step;
+        }
+        if ((Id > 0) != (Next > 0))
+        {
+          Edge(Id, false); // the centre line
+        }
+        else
+        {
+          Edge(std::abs(Id) < std::abs(Next) ? Id : Next, true);
+        }
+        Id = Next;
+      }
+    }
+    // Off or onto the road: the edge of that lane on the side the point is.
+    // A lane's transform looks along its driving direction, so its right is
+    // outwards on both sides of the road.
+    auto Side = [&Map, &Edge](const Waypoint &Lane, const carla::geom::Location &Point)
+    {
+      const carla::geom::Transform Centre = Map.ComputeTransform(Lane);
+      const carla::geom::Vector3D Right = Centre.GetRightVector();
+      const carla::geom::Vector3D Offset = Point - Centre.location;
+      Edge(Lane.lane_id, Offset.x * Right.x + Offset.y * Right.y > 0.0f);
+    };
+    if (bOff1)
+    {
+      Side(*W1, To);
+    }
+    if (bOff0)
+    {
+      Side(*W0, From);
+    }
+    return Result;
   }
 
   FString Capitalize(const FString &Word)
@@ -261,9 +362,56 @@ float FServerDriveReport::SpeedLimitKmh() const
   {
     return -1.0f;
   }
+  return PostedMph(Kmh) * KmhPerMph;
+}
+
+float FServerDriveReport::PostedMph(float LimitKmh)
+{
   // A US road: the map's metric limit snapped to the nearest 5 mph.
-  const float Mph = FMath::Max(5.0f, FMath::RoundToFloat(Kmh / KmhPerMph / 5.0f) * 5.0f);
-  return Mph * KmhPerMph;
+  return FMath::Max(5.0f, FMath::RoundToFloat(LimitKmh / KmhPerMph / 5.0f) * 5.0f);
+}
+
+void FServerDriveReport::UpdateJudgedLimit(double Now)
+{
+  const float Posted = SpeedLimitKmh();
+  if (Posted <= 0.0f)
+  {
+    JudgedLimitKmh = LastPostedKmh = DropFromKmh = -1.0f;
+    return;
+  }
+  if (LastPostedKmh > 0.0f && Posted < LastPostedKmh - 0.5f)
+  {
+    // A drop: ease in from where the judged limit is now (which is above
+    // the old posted one when an earlier drop is still easing in).
+    DropFromKmh = FMath::Max(JudgedLimitKmh, Posted);
+    DropTime = Now;
+  }
+  LastPostedKmh = Posted;
+  JudgedLimitKmh = Posted;
+  if (DropFromKmh > Posted)
+  {
+    const float Decel = FMath::Max(CVarSpeedLimitDropDecel.GetValueOnAnyThread(), 0.0f);
+    const double Easing = Now - DropTime - FMath::Max(CVarSpeedLimitDropDelay.GetValueOnAnyThread(), 0.0f);
+    const float Eased = Decel > 0.0f
+        ? DropFromKmh - static_cast<float>(FMath::Max(Easing, 0.0)) * Decel * 3.6f
+        : Posted;
+    JudgedLimitKmh = FMath::Max(Eased, Posted);
+  }
+  if (JudgedLimitKmh <= Posted)
+  {
+    DropFromKmh = -1.0f; // eased in (or the limit went up)
+  }
+}
+
+FString FServerDriveReport::SpeedingDetails(double Duration) const
+{
+  if (SpeedingPeakLimit > SpeedingPeakPosted + 0.5f)
+  {
+    return FString::Printf(TEXT("peak %.0f mph against %.0f mph (slowing for a %.0f mph zone) for %.1f s"),
+        SpeedingPeak / KmhPerMph, SpeedingPeakLimit / KmhPerMph, SpeedingPeakPosted / KmhPerMph, Duration);
+  }
+  return FString::Printf(TEXT("peak %.0f mph in a %.0f mph zone for %.1f s"),
+      SpeedingPeak / KmhPerMph, SpeedingPeakLimit / KmhPerMph, Duration);
 }
 
 FServerDriveReport::FEvent FServerDriveReport::MakeEvent(const TCHAR *Name, bool bViolation) const
@@ -286,6 +434,13 @@ void FServerDriveReport::Add(FEvent Event)
 {
   if (Event.bViolation)
   {
+    if (!bScoring)
+    {
+      // Before the mission starts or after it ends: not tracked.
+      UE_LOG(LogCarlaDriveReport, Verbose, TEXT("Drive report: %.1f s %s (no mission under way: not recorded)"),
+          Event.DriveTime, *Event.Name);
+      return;
+    }
     ++ViolationCount;
   }
   UE_LOG(LogCarlaDriveReport, Log, TEXT("Drive report: %.1f s %s %s %s"),
@@ -310,6 +465,7 @@ void FServerDriveReport::Tick()
   DistanceMeters += SpeedKmh() / 3.6 * Delta;
 
   CloseContacts(false);
+  UpdateJudgedLimit(Now);
   TrackSpeeding(false);
   TrackLaneMarkings();
   TrackTrafficLight();
@@ -394,7 +550,7 @@ void FServerDriveReport::CloseContacts(bool bAll)
 void FServerDriveReport::TrackSpeeding(bool bFinish)
 {
   const float Speed = SpeedKmh();
-  const float Limit = SpeedLimitKmh();
+  const float Limit = JudgedLimitKmh;
   const double Now = GameTime();
   if (!bSpeeding)
   {
@@ -404,21 +560,29 @@ void FServerDriveReport::TrackSpeeding(bool bFinish)
       SpeedingEvent = MakeEvent(TEXT("Speeding"), true);
       SpeedingStart = Now;
       SpeedingPeak = Speed;
+      SpeedingPeakLimit = Limit;
+      SpeedingPeakPosted = SpeedLimitKmh();
     }
     return;
   }
-  SpeedingPeak = FMath::Max(SpeedingPeak, Speed);
-  if (!bFinish && Limit > 0.0f && Speed > SpeedingEvent.SpeedLimitKmh)
+  // Scored by the moment furthest over the judged limit.
+  if (Limit > 0.0f && Speed - Limit > SpeedingPeak - SpeedingPeakLimit)
   {
-    return; // still above the limit it started under
+    SpeedingPeak = Speed;
+    SpeedingPeakLimit = Limit;
+    SpeedingPeakPosted = SpeedLimitKmh();
+  }
+  if (!bFinish && Limit > 0.0f && Speed > Limit)
+  {
+    return; // still over
   }
   bSpeeding = false;
   const double Duration = Now - SpeedingStart;
   if (Duration >= SpeedingMinSeconds)
   {
     SpeedingEvent.SpeedKmh = SpeedingPeak;
-    SpeedingEvent.Details = FString::Printf(TEXT("peak %.0f mph in a %.0f mph zone for %.1f s"),
-        SpeedingPeak / KmhPerMph, SpeedingEvent.SpeedLimitKmh / KmhPerMph, Duration);
+    SpeedingEvent.SpeedLimitKmh = SpeedingPeakLimit;
+    SpeedingEvent.Details = SpeedingDetails(Duration);
     Add(SpeedingEvent);
   }
 }
@@ -453,13 +617,15 @@ void FServerDriveReport::TrackLaneMarkings()
 
   LaneMarkingType Solid = LaneMarkingType::None;
   LaneMarkingType Broken = LaneMarkingType::None;
+  float BrokenSideways = 0.0f; // the crossing corner's move to the car's right (cm)
+  const FVector Right = Transform.GetRotation().GetRightVector();
   for (int32 Index = 0; Index < 4; ++Index)
   {
     if (FVector::DistSquared(Corners[Index], Next[Index]) < 1.0f)
     {
       continue;
     }
-    for (const auto &Marking : RoadMap->CalculateCrossedLanes(
+    for (const auto &Marking : CrossedMarkings(*RoadMap,
              carla::geom::Location(Corners[Index]), carla::geom::Location(Next[Index])))
     {
       if (IsSolid(Marking.type) && Solid == LaneMarkingType::None)
@@ -469,32 +635,81 @@ void FServerDriveReport::TrackLaneMarkings()
       else if (IsBroken(Marking.type) && Broken == LaneMarkingType::None)
       {
         Broken = Marking.type;
+        BrokenSideways = FVector::DotProduct(Next[Index] - Corners[Index], Right);
       }
     }
   }
   FMemory::Memcpy(Corners, Next, sizeof(Corners));
 
-  const double Now = GameTime();
-  if (Solid != LaneMarkingType::None && Now - LastSolidCrossing >= CrossingCooldownSeconds)
+  // Over a solid line: one under the car, across its front or its rear.
+  // The wheel rumbles at once; it counts after a grace period, so a wheel
+  // brushing the line is not a crossing.
+  LaneMarkingType Under = LaneMarkingType::None;
+  const int32 Across[2][2] = {{2, 0}, {3, 1}}; // front left -> right, rear left -> right
+  for (const auto &Pair : Across)
   {
-    LastSolidCrossing = Now;
-    LastBrokenCrossing = Now; // the same manoeuvre: do not count it twice
-    FEvent Event = MakeEvent(TEXT("Crossed solid line"), true);
-    Event.Details = FString(TEXT("crossed ")) + LaneMarkingName(Solid);
-    Add(MoveTemp(Event));
+    for (const auto &Marking : CrossedMarkings(*RoadMap,
+             carla::geom::Location(Next[Pair[0]]), carla::geom::Location(Next[Pair[1]])))
+    {
+      if (IsSolid(Marking.type) && Under == LaneMarkingType::None)
+      {
+        Under = Marking.type;
+      }
+    }
+  }
+  const double Now = GameTime();
+  if (Under == LaneMarkingType::None)
+  {
+    bOnSolidLine = false;
+  }
+  else
+  {
+    if (!bOnSolidLine)
+    {
+      bOnSolidLine = true;
+      bSolidLineCounted = false;
+      SolidLineSince = Now;
+    }
+    const double Grace = FMath::Max(CVarSolidLineGrace.GetValueOnGameThread(), 0.0f);
+    if (!bSolidLineCounted && Now - SolidLineSince >= Grace && Now - LastSolidCrossing >= CrossingCooldownSeconds)
+    {
+      bSolidLineCounted = true;
+      LastSolidCrossing = Now;
+      LastBrokenCrossing = Now; // the same manoeuvre: do not count it twice
+      FEvent Event = MakeEvent(TEXT("Crossed solid line"), true);
+      Event.Details = FString::Printf(TEXT("over %s for over %.1f s"), LaneMarkingName(Under), Grace);
+      Add(MoveTemp(Event));
+    }
+  }
+
+  if (Solid != LaneMarkingType::None || bOnSolidLine)
+  {
+    // A corner over a solid line, or the car on one: not a lane change
+    // (it counts above, if it stays).
+    LastBrokenCrossing = Now;
   }
   else if (Broken != LaneMarkingType::None && Now - LastBrokenCrossing >= CrossingCooldownSeconds)
   {
     LastBrokenCrossing = Now;
+    // Signalled the way the car went: right, or left.
     const FVehicleLightState Lights = Vehicle->GetVehicleLightState();
-    if (Lights.LeftBlinker || Lights.RightBlinker)
+    const bool bToRight = BrokenSideways > 0.0f;
+    const TCHAR *Way = bToRight ? TEXT("right") : TEXT("left");
+    if ((bToRight && Lights.RightBlinker) || (!bToRight && Lights.LeftBlinker))
     {
       LastSignalledLaneChange = Now;
+    }
+    else if (Lights.LeftBlinker || Lights.RightBlinker)
+    {
+      FEvent Event = MakeEvent(TEXT("Lane change with wrong signal"), true);
+      Event.Details = FString::Printf(TEXT("crossed %s to the %s, signalling %s"), LaneMarkingName(Broken), Way,
+          bToRight ? TEXT("left") : TEXT("right"));
+      Add(MoveTemp(Event));
     }
     else
     {
       FEvent Event = MakeEvent(TEXT("Lane change without signal"), true);
-      Event.Details = FString(TEXT("crossed ")) + LaneMarkingName(Broken);
+      Event.Details = FString::Printf(TEXT("crossed %s to the %s"), LaneMarkingName(Broken), Way);
       Add(MoveTemp(Event));
     }
   }
@@ -657,18 +872,18 @@ void FServerDriveReport::Write()
   // as they stand, so a crash mid-drive still leaves them in the file.
   TArray<FEvent> Rows = Events;
   int32 Violations = ViolationCount;
-  if (bSpeeding)
+  if (bSpeeding && bScoring)
   {
     FEvent Open = SpeedingEvent;
     Open.SpeedKmh = SpeedingPeak;
-    Open.Details = FString::Printf(TEXT("peak %.0f mph in a %.0f mph zone for %.1f s (ongoing)"),
-        SpeedingPeak / KmhPerMph, SpeedingEvent.SpeedLimitKmh / KmhPerMph, GameTime() - SpeedingStart);
+    Open.SpeedLimitKmh = SpeedingPeakLimit;
+    Open.Details = SpeedingDetails(GameTime() - SpeedingStart) + TEXT(" (ongoing)");
     Rows.Add(Open);
     ++Violations;
   }
   for (const auto &Pair : Contacts)
   {
-    if (Pair.Value.bReportable)
+    if (Pair.Value.bReportable && bScoring)
     {
       FEvent Open = Pair.Value.Event;
       Open.Details = FString::Printf(TEXT("peak impulse %.0f N s (ongoing)"), Pair.Value.PeakImpulse);

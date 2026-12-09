@@ -897,6 +897,21 @@ void FCarlaEngine::OnPreTick(UWorld *World, ELevelTick TickType, float DeltaSeco
   {
     return;
   }
+  // OnWorldTickStart passes the frame's real delta, before UWorld::Tick
+  // applies the world's time dilation: scale it the same, so the episode's
+  // clock and what steps on it (the server traffic and walkers) keep pace
+  // with physics and animation when the game runs faster or slower
+  // (-server-speed). The same delta at 1x.
+  if (World != nullptr && World->GetWorldSettings() != nullptr && !FApp::IsBenchmarking())
+  {
+    AWorldSettings *WorldSettings = World->GetWorldSettings();
+    const float Dilation = WorldSettings->GetEffectiveTimeDilation();
+    if (Dilation != 1.0f)
+    {
+      // As UWorld::Tick: dilated, then clamped (MaxUndilatedFrameTime).
+      DeltaSeconds = WorldSettings->FixupDeltaSeconds(DeltaSeconds * Dilation, DeltaSeconds);
+    }
+  }
 
   if (!bIsPrimaryServer)
   {

@@ -150,7 +150,24 @@ static const float COLLISION_RADIUS_STOP = 8.0f;
 static const float COLLISION_RADIUS_MIN = 20.0f;
 static const float COLLISION_RADIUS_RATE = 2.65f;
 static const float MAX_LOCKING_EXTENSION = 10.0f;
-static const float WALKER_TIME_EXTENSION = 1.5f;
+// Server traffic: how far ahead (s of its walking) a pedestrian is predicted,
+// forward only, and the room (m) kept round it on every side. Pedestrians
+// no longer step aside for cars (servercrowd CrowdTuning), so cars give them
+// space: one about to step into the lane, or within this of the car's path,
+// is waited for.
+static const float WALKER_TIME_EXTENSION = 3.0f;
+static const float WALKER_SIDE_MARGIN = 0.6f;
+// A pedestrian standing (slower than WALKER_MOVING_SPEED, m/s), waiting at the
+// kerb or by the road, only keeps this much room: with the walking margin, a
+// car turning past one on the corner stopped for it and blocked the traffic.
+static const float WALKER_STANDING_MARGIN = 0.15f;
+static const float WALKER_MOVING_SPEED = 0.3f;
+// A car stops at least this far (m) short of a pedestrian in its path, and
+// slows towards it at no more than this deceleration (m/s^2).
+static const float PEDESTRIAN_STOP_GAP = 3.0f;
+static const float PEDESTRIAN_DECELERATION = 5.0f;
+// Within this much (m) of the stop gap, the car brakes fully.
+static const float PEDESTRIAN_EMERGENCY_MARGIN = 1.5f;
 static const float SQUARE_ROOT_OF_TWO = 1.414f;
 static const float VERTICAL_OVERLAP_THRESHOLD = 4.0f;
 static const float EPSILON = 2.0f * std::numeric_limits<float>::epsilon();

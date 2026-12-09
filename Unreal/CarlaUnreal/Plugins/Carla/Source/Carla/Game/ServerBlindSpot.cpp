@@ -41,7 +41,7 @@ namespace
   constexpr int32 ChimeBeeps = 3;
   constexpr float ChimeBeepSeconds = 0.09f;
   constexpr float ChimeGapSeconds = 0.07f;
-  constexpr float ChimeVolume = 0.35f;
+  constexpr float ChimeVolume = 0.1f;
 }
 
 FServerBlindSpot::FServerBlindSpot(ACarlaWheeledVehicle &InVehicle, const FVector &InBoundsOrigin,
@@ -190,4 +190,13 @@ void FServerBlindSpot::Scan()
       Occupant[Side].Reset();
     }
   }
+}
+
+void FServerBlindSpot::SetMode(EServerWarningMode NewMode)
+{
+  if (NewMode == EServerWarningMode::VisualAudio && Mode != NewMode && ChimeSound)
+  {
+    ChimeSound->Play();
+  }
+  Mode = NewMode;
 }

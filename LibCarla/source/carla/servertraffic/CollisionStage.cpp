@@ -1,3 +1,4 @@
+#include <algorithm>
 
 #include "carla/geom/Math.h"
 
@@ -14,6 +15,65 @@ using TLS = carla::rpc::TrafficLightState;
 
 using namespace constants::Collision;
 using constants::WaypointSelection::JUNCTION_LOOK_AHEAD;
+
+// Server traffic: whether a pedestrian's next WALKER_TIME_EXTENSION seconds
+// of walking (or where it stands) cross the vehicle's own path, followed
+// waypoint by waypoint (through turns) as far as it needs to stop for it; and
+// the room left before the stop gap. The geodesic boundary looks only as far
+// as BOUNDARY_EXTENSION_MINIMUM + (0.36 v)^2 (5.7 m at 18 km/h), too short to
+// stop PEDESTRIAN_STOP_GAP short of a pedestrian at turning speed.
+static std::pair<bool, float> PedestrianOnPath(const SimulationState &state, const Buffer &buffer,
+                                               const ActorId ego, const ActorId pedestrian) {
+  const cg::Location ego_location = state.GetLocation(ego);
+  const cg::Vector3D ego_dimensions = state.GetDimensions(ego);
+  const float speed = state.GetVelocity(ego).Length();
+  const float look = std::max(8.0f, speed * speed / (2.0f * 4.0f) + PEDESTRIAN_STOP_GAP + 2.0f * ego_dimensions.x);
+
+  const cg::Location walker = state.GetLocation(pedestrian);
+  const cg::Vector3D walker_velocity = state.GetVelocity(pedestrian);
+  const bool walking = walker_velocity.Length() >= WALKER_MOVING_SPEED;
+  const cg::Location walker_end = walking ? walker + cg::Location(walker_velocity * WALKER_TIME_EXTENSION) : walker;
+  // the car's half width and the walker's, and a little room: less than the
+  // boundary's WALKER_SIDE_MARGIN, as a lane's centre is only ~1.75 m from its
+  // edge and pedestrians walking along the kerb must not stop the traffic
+  const float reach = ego_dimensions.y + (walking ? 0.3f : 0.1f) + state.GetDimensions(pedestrian).y;
+
+  // 2D distance from a point to the walker's predicted segment
+  const float sx = walker_end.x - walker.x, sy = walker_end.y - walker.y;
+  const float segment_squared = sx * sx + sy * sy;
+  auto distance_to_walk = [&](const cg::Location &point) {
+    float t = segment_squared > 0.0f ? ((point.x - walker.x) * sx + (point.y - walker.y) * sy) / segment_squared : 0.0f;
+    t = std::min(std::max(t, 0.0f), 1.0f);
+    const float ex = walker.x + sx * t - point.x, ey = walker.y + sy * t - point.y;
+    return std::sqrt(ex * ex + ey * ey);
+  };
+
+  float travelled = 0.0f;
+  cg::Location previous = ego_location;
+  for (const SimpleWaypointPtr &waypoint : buffer) {
+    const cg::Location location = waypoint->GetLocation();
+    travelled += cg::Math::Distance2D(previous, location);
+    previous = location;
+    if (travelled > look) {
+      break;
+    }
+    if (travelled < 0.5f * ego_dimensions.x) {
+      continue; // under the car's own back half
+    }
+    // and anyone walking inside the lane itself (half its width from the
+    // centre): pedestrians walking along a lane's edge at a corner were
+    // clipped by turning cars, being outside the car's own reach until too
+    // late (not those standing: one waiting at the kerb may stand just
+    // inside the lane's edge, and would hold the traffic)
+    const auto lane = waypoint->GetWaypoint();
+    const float lane_reach = lane != nullptr ? 0.5f * static_cast<float>(lane->GetLaneWidth()) : 0.0f;
+    if (std::abs(location.z - walker.z) < VERTICAL_OVERLAP_THRESHOLD &&
+        distance_to_walk(location) < (walking ? std::max(reach, lane_reach) : reach)) {
+      return {true, std::max(travelled - ego_dimensions.x - PEDESTRIAN_STOP_GAP, 0.0f)};
+    }
+  }
+  return {false, std::numeric_limits<float>::infinity()};
+}
 
 CollisionStage::CollisionStage(
   const std::vector<ActorId> &vehicle_id_list,
@@ -67,6 +127,16 @@ void CollisionStage::Update(const unsigned long index) {
       }
     }
 
+    // Server traffic: and every pedestrian in range, by distance.
+    for (const ActorId pedestrian_id : simulation_state.GetPedestrianIds()) {
+      const cg::Location &pedestrian_location = simulation_state.GetLocation(pedestrian_id);
+      if (overlapping_actors.find(pedestrian_id) == overlapping_actors.end()
+          && cg::Math::DistanceSquared(pedestrian_location, ego_location) < collision_radius_square
+          && std::abs(ego_location.z - pedestrian_location.z) < VERTICAL_OVERLAP_THRESHOLD) {
+        collision_candidate_ids.push_back(pedestrian_id);
+      }
+    }
+
     // Sorting collision candidates in accending order of distance to current vehicle.
     std::sort(collision_candidate_ids.begin(), collision_candidate_ids.end(),
               [this, &ego_location](const ActorId &a_id_1, const ActorId &a_id_2) {
@@ -89,6 +159,16 @@ void CollisionStage::Update(const unsigned long index) {
         std::pair<bool, float> negotiation_result = NegotiateCollision(ego_actor_id,
                                                                        other_actor_id,
                                                                        look_ahead_index);
+        // Server traffic: a pedestrian the boundaries miss, but whose walk
+        // crosses the car's path within its stopping distance.
+        if (!negotiation_result.first && other_actor_type == ActorType::Pedestrian) {
+          const float along = cg::Math::Dot(simulation_state.GetLocation(other_actor_id) - ego_location,
+                                            simulation_state.GetHeading(ego_actor_id));
+          const bool stopped = velocity < 0.5f;
+          if (along >= 0.0f && !(stopped && along < simulation_state.GetDimensions(ego_actor_id).x)) {
+            negotiation_result = PedestrianOnPath(simulation_state, ego_buffer, ego_actor_id, other_actor_id);
+          }
+        }
         if (negotiation_result.first) {
           if ((other_actor_type == ActorType::Vehicle
                && parameters.GetPercentageIgnoreVehicles(ego_actor_id) <= random_device.next())
@@ -103,6 +183,32 @@ void CollisionStage::Update(const unsigned long index) {
     }
   }
 
+  // Server traffic: break gridlocks. When stopped cars wait on each other in
+  // a loop (a junction's cars each yielding to the next), nobody moves again
+  // until the stuck cars are removed: the one with the lowest id in the loop
+  // goes. The others' hazards are this frame's (already planned) or the last.
+  if (collision_hazard && obstacle_id != 0u && simulation_state.ContainsActor(ego_actor_id)
+      && simulation_state.GetVelocity(ego_actor_id).Length() < 0.5f
+      && simulation_state.GetType(obstacle_id) == ActorType::Vehicle) {
+    ActorId lowest = ego_actor_id;
+    ActorId current = obstacle_id;
+    for (int depth = 0; depth < 6 && current != 0u; ++depth) {
+      if (current == ego_actor_id) {
+        if (lowest == ego_actor_id) {
+          collision_hazard = false;
+          obstacle_id = 0u;
+          available_distance_margin = std::numeric_limits<float>::infinity();
+        }
+        break;
+      }
+      lowest = std::min(lowest, current);
+      const auto it = last_hazards.find(current);
+      current = it != last_hazards.end() ? it->second : 0u;
+    }
+  }
+
+  last_hazards[ego_actor_id] = collision_hazard ? obstacle_id : 0u;
+
   CollisionHazardData &output_element = output_array.at(index);
   output_element.hazard_actor_id = obstacle_id;
   output_element.hazard = collision_hazard;
@@ -111,10 +217,12 @@ void CollisionStage::Update(const unsigned long index) {
 
 void CollisionStage::RemoveActor(const ActorId actor_id) {
   collision_locks.erase(actor_id);
+  last_hazards.erase(actor_id);
 }
 
 void CollisionStage::Reset() {
   collision_locks.clear();
+  last_hazards.clear();
 }
 
 float CollisionStage::GetBoundingBoxExtention(const ActorId actor_id) {
@@ -143,12 +251,31 @@ LocationVector CollisionStage::GetBoundary(const ActorId actor_id) {
   const cg::Vector3D heading_vector = simulation_state.GetHeading(actor_id);
 
   float forward_extension = 0.0f;
-  if (actor_type == ActorType::Pedestrian) {
-    // Extend the pedestrians bbox to "predict" where they'll be and avoid collisions.
-    forward_extension = simulation_state.GetVelocity(actor_id).Length() * WALKER_TIME_EXTENSION;
-  }
-
   cg::Vector3D dimensions = simulation_state.GetDimensions(actor_id);
+  if (actor_type == ActorType::Pedestrian) {
+    // Server traffic: a pedestrian's box reaches ahead of it along where it
+    // walks (and only ahead: it used to grow sideways and backwards as much,
+    // so one walking along the kerb reached into the lane), with
+    // WALKER_SIDE_MARGIN of room all round.
+    const cg::Vector3D walker_velocity = simulation_state.GetVelocity(actor_id);
+    const float walker_speed = walker_velocity.Length();
+    const cg::Vector3D walker_heading = walker_speed > 0.1f
+        ? walker_velocity.MakeUnitVector(EPSILON) : heading_vector;
+    const bool walking = walker_speed >= WALKER_MOVING_SPEED;
+    const float margin = walking ? WALKER_SIDE_MARGIN : WALKER_STANDING_MARGIN;
+    const float prediction = walking ? walker_speed * WALKER_TIME_EXTENSION : 0.0f;
+    const cg::Vector3D ahead = walker_heading * (dimensions.x + margin + prediction);
+    const cg::Vector3D behind = walker_heading * (dimensions.x + margin);
+    const cg::Vector3D side = cg::Vector3D(-walker_heading.y, walker_heading.x, 0.0f).MakeUnitVector(EPSILON)
+        * (dimensions.y + margin);
+    const cg::Location walker_location = simulation_state.GetLocation(actor_id);
+    return {
+        walker_location + cg::Location(ahead - side),
+        walker_location + cg::Location(-1.0f * behind - side),
+        walker_location + cg::Location(-1.0f * behind + side),
+        walker_location + cg::Location(ahead + side),
+    };
+  }
 
   float bbox_x = dimensions.x;
   float bbox_y = dimensions.y;
@@ -349,8 +476,20 @@ std::pair<bool, float> CollisionStage::NegotiateCollision(const ActorId referenc
   SimpleWaypointPtr look_ahead_point = reference_vehicle_buffer.at(reference_junction_look_ahead_index);
   bool ego_at_junction_entrance = !closest_point->CheckJunction() && look_ahead_point->CheckJunction();
 
+  // Server traffic: a car never waits for a pedestrian behind its middle,
+  // and once stopped, only for one in front of it. One beside a stopped car
+  // (walking into the side of a car stopped on a crosswalk) held it there for
+  // ever, the car waiting for the walkers and the walkers for the car; but a
+  // moving car minds those beside its front half, which a turn sweeps into.
+  const float along_ego = cg::Math::Dot(other_location - reference_location, reference_heading);
+  const bool ego_stopped = simulation_state.GetVelocity(reference_vehicle_id).Length() < 0.5f;
+  const bool pedestrian_not_ahead = simulation_state.GetType(other_actor_id) == ActorType::Pedestrian
+      && (along_ego < 0.0f
+          || (ego_stopped && along_ego < simulation_state.GetDimensions(reference_vehicle_id).x));
+
   // Conditions to consider collision negotiation.
-  if (!(ego_at_junction_entrance && ego_at_traffic_light && ego_stopped_by_light)
+  if (!pedestrian_not_ahead
+      && !(ego_at_junction_entrance && ego_at_traffic_light && ego_stopped_by_light)
       && ((ego_inside_junction && other_vehicles_in_cross_detection_range)
           || (!ego_inside_junction && other_vehicle_in_front && other_vehicle_in_ego_range))) {
     GeometryComparison geometry_comparison = GetGeometryBetweenActors(reference_vehicle_id, other_actor_id);
@@ -368,14 +507,18 @@ std::pair<bool, float> CollisionStage::NegotiateCollision(const ActorId referenc
     bool lower_priority = !ego_path_priority && (other_path_priority || !ego_angular_priority);
     bool blocked_by_other_or_lower_priority = !ego_path_clear || (other_path_clear && lower_priority);
     bool yield_pre_crash = !vehicle_bbox_touching && blocked_by_other_or_lower_priority;
-    bool yield_post_crash = vehicle_bbox_touching && !ego_angular_priority;
+    // Server traffic: a car always gives way to a pedestrian it is touching
+    // (it used to push on when it had the angular priority).
+    const bool other_is_pedestrian = simulation_state.GetType(other_actor_id) == ActorType::Pedestrian;
+    bool yield_post_crash = vehicle_bbox_touching && (!ego_angular_priority || other_is_pedestrian);
 
     if (geodesic_path_bbox_touching && (yield_pre_crash || yield_post_crash)) {
 
       hazard = true;
 
       const float reference_lead_distance = parameters.GetDistanceToLeadingVehicle(reference_vehicle_id);
-      const float specific_distance_margin = std::max(reference_lead_distance, MIN_REFERENCE_DISTANCE);
+      const float specific_distance_margin = std::max(reference_lead_distance,
+          other_is_pedestrian ? PEDESTRIAN_STOP_GAP : MIN_REFERENCE_DISTANCE);
       available_distance_margin = static_cast<float>(std::max(geometry_comparison.reference_vehicle_to_other_geodesic
                                                               - static_cast<double>(specific_distance_margin), 0.0));
 

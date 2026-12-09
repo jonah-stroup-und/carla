@@ -42,7 +42,8 @@ public:
   FServerBlindSpot &operator=(const FServerBlindSpot &) = delete;
 
   EServerWarningMode GetMode() const { return Mode; }
-  void SetMode(EServerWarningMode NewMode) { Mode = NewMode; }
+  /// Switching to visual + audio plays the chime once, to hear it.
+  void SetMode(EServerWarningMode NewMode);
 
   /// Lights both indicators steadily whatever is around, for lining the
   /// mirror icons up (-server-blind-spot-test).

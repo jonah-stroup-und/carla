@@ -27,6 +27,16 @@ void SimulationState::RemoveActor(ActorId actor_id) {
   tl_state_map.erase(actor_id);
 }
 
+std::vector<ActorId> SimulationState::GetPedestrianIds() const {
+  std::vector<ActorId> ids;
+  for (const auto &entry : static_attribute_map) {
+    if (entry.second.actor_type == ActorType::Pedestrian) {
+      ids.push_back(entry.first);
+    }
+  }
+  return ids;
+}
+
 void SimulationState::Reset() {
   actor_set.clear();
   kinematic_state_map.clear();
