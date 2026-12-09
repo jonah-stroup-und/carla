@@ -641,6 +641,15 @@ void FServerDriveReport::TrackLaneMarkings()
   }
   FMemory::Memcpy(Corners, Next, sizeof(Corners));
 
+  // A mission leg into or out of a parking lot (an off-road waypoint): the
+  // road's edge line is crossed on purpose; no line counts, no rumble.
+  if (bLaneChecksSuspended)
+  {
+    bOnSolidLine = false;
+    LastBrokenCrossing = GameTime();
+    return;
+  }
+
   // Over a solid line: one under the car, across its front or its rear.
   // The wheel rumbles at once; it counts after a grace period, so a wheel
   // brushing the line is not a crossing.

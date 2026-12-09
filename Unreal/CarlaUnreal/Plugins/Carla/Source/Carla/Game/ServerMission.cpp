@@ -60,6 +60,9 @@ namespace
   constexpr float MissionStartFarReach = 3000.0f;
   /// A click this far (cm) from any driving lane is not on a road.
   constexpr float MissionSnapReach = 1500.0f;
+  /// An off-road waypoint (a parking lot) joins the road graph at a lane
+  /// within this (cm) of it, by a straight line.
+  constexpr float MissionOffRoadReach = 4000.0f;
   /// A waypoint is reached within its radius horizontally and this vertically.
   constexpr float MissionReachHeight = 500.0f;
   /// The road surface is looked for this far (cm) above and below the
@@ -67,6 +70,8 @@ namespace
   constexpr float MissionGroundReach = 60.0f;
   /// The line on the road: width and height above it (cm).
   constexpr float MissionLineWidth = 70.0f;
+  /// An off-road line starts this far (cm) ahead of the car's front.
+  constexpr float MissionLineFrontGap = 100.0f;
   constexpr float MissionLineLift = 12.0f;
   /// The waypoint's ring width (cm), and the arrow floating over it, tip
   /// down: the tip's height above the road, the head's length and radius,
@@ -252,6 +257,7 @@ void FServerMission::Load()
 {
   FileStamp = IFileManager::Get().GetTimeStamp(*Path);
   Waypoints.Reset();
+  OffRoad.Reset();
   bHasStart = false;
   FString Text;
   if (!FFileHelper::LoadFileToString(Text, *Path))
@@ -319,6 +325,8 @@ void FServerMission::Load()
       const double Y = (*Xyz)[1]->AsNumber();
       const double Z = Xyz->Num() >= 3 ? (*Xyz)[2]->AsNumber() : 0.0;
       Waypoints.Add(FVector(X, Y, Z) * 100.0);
+      // [x, y, z, 1]: off the road (a parking lot)
+      OffRoad.Add(Xyz->Num() >= 4 && (*Xyz)[3]->AsNumber() != 0.0);
     }
   }
   Events->Load(Root);
@@ -354,7 +362,8 @@ void FServerMission::Save() const
   for (int32 Index = 0; Index < Waypoints.Num(); ++Index)
   {
     const FVector Meters = Waypoints[Index] / 100.0;
-    Out += FString::Printf(TEXT("    [%.2f, %.2f, %.2f]%s\n"), Meters.X, Meters.Y, Meters.Z,
+    Out += FString::Printf(TEXT("    [%.2f, %.2f, %.2f%s]%s\n"), Meters.X, Meters.Y, Meters.Z,
+        OffRoad.IsValidIndex(Index) && OffRoad[Index] ? TEXT(", 1") : TEXT(""),
         Index + 1 < Waypoints.Num() ? TEXT(",") : TEXT(""));
   }
   Out += TEXT("  ],\n");
@@ -474,11 +483,77 @@ TArray<int32> FServerMission::FindCarStarts(const FVector &Location, const FVect
   return Starts;
 }
 
-bool FServerMission::RouteFrom(const TArray<int32> &Starts, const FVector &TargetLocation, TArray<FVector> &OutPoints, int32 *OutEnd)
+bool FServerMission::IsOffRoad(const FVector &Location, const FVector &Forward) const
+{
+  return Graph.FindStarts(Location, Forward, MissionStartReach).Num() == 0;
+}
+
+bool FServerMission::IsOffRoadLeg() const
+{
+  if (!OffRoad.IsValidIndex(Target))
+  {
+    return false;
+  }
+  // Into an off-road waypoint, or out of one (the waypoint before, or, on
+  // the first leg, a start off the road).
+  if (OffRoad[Target] || (Target > 0 && OffRoad[Target - 1]))
+  {
+    return true;
+  }
+  return Target == 0 && bHasStart && IsOffRoad(StartPose.GetLocation(), StartPose.GetRotation().GetForwardVector());
+}
+
+bool FServerMission::BuildLeg(const FVector &From, const FVector &FromForward, bool bFromOffRoad,
+    const TArray<int32> &Starts, int32 To, TArray<FVector> &OutPoints, int32 *OutEnd)
+{
+  OutPoints.Reset();
+  if (OutEnd != nullptr)
+  {
+    *OutEnd = INDEX_NONE;
+  }
+  const FVector &Goal = Waypoints[To];
+  const bool bToOffRoad = OffRoad.IsValidIndex(To) && OffRoad[To];
+  // Across the lot: straight.
+  if (bFromOffRoad && bToOffRoad)
+  {
+    OutPoints.Add(From);
+    OutPoints.Add(Goal);
+    return true;
+  }
+  // Out of the lot: onto a lane near the off-road point heading the leg's
+  // way, else the nearest within reach.
+  TArray<int32> LegStarts = Starts;
+  if (bFromOffRoad)
+  {
+    const FVector Toward = (Goal - From).GetSafeNormal2D();
+    LegStarts = Graph.FindStarts(From, Toward, MissionOffRoadReach);
+    if (LegStarts.Num() == 0)
+    {
+      const int32 Nearest = Graph.FindNearest(From, FVector::ZeroVector, MissionOffRoadReach);
+      if (Nearest != INDEX_NONE)
+      {
+        LegStarts.Add(Nearest);
+      }
+    }
+  }
+  // Into the lot: to a lane within reach of it, then straight in.
+  if (!RouteFrom(LegStarts, Goal, OutPoints, OutEnd, bToOffRoad ? MissionOffRoadReach : -1.0f))
+  {
+    return false;
+  }
+  if (bFromOffRoad)
+  {
+    OutPoints.Insert(From, 0);
+  }
+  return true;
+}
+
+bool FServerMission::RouteFrom(const TArray<int32> &Starts, const FVector &TargetLocation, TArray<FVector> &OutPoints, int32 *OutEnd,
+    float GoalRadius)
 {
   OutPoints.Reset();
   TArray<int32> Nodes;
-  if (Starts.Num() == 0 || !Graph.FindRoute(Starts, TargetLocation, Radius, Nodes))
+  if (Starts.Num() == 0 || !Graph.FindRoute(Starts, TargetLocation, GoalRadius > 0.0f ? GoalRadius : Radius, Nodes))
   {
     return false;
   }
@@ -581,6 +656,8 @@ void FServerMission::Tick(APlayerController &Controller, ACarlaWheeledVehicle &C
   }
   // Violations are tracked only from the mission's start to its end.
   Report.SetScoring(bActive && !bPlanning && bStarted && !bComplete && Waypoints.Num() > 0);
+  // No lane line checks on a leg into or out of a parking lot.
+  Report.SetLaneChecksSuspended(bActive && !bPlanning && !bComplete && !Graph.IsEmpty() && IsOffRoadLeg());
 }
 
 void FServerMission::TickDriving(ACarlaWheeledVehicle &Car, FServerDriveReport &Report, const FServerPillars *Pillars, float DeltaSeconds)
@@ -644,7 +721,8 @@ void FServerMission::TickDriving(ACarlaWheeledVehicle &Car, FServerDriveReport &
   const FVector Location = Car.GetActorLocation();
   const FVector &Goal = Waypoints[Target];
   bool bArrived = FVector::Dist2D(Location, Goal) <= Radius && FMath::Abs(Location.Z - Goal.Z) <= MissionReachHeight;
-  if (bArrived && EnsureGraph())
+  const bool bGoalOffRoad = OffRoad.IsValidIndex(Target) && OffRoad[Target];
+  if (bArrived && !bGoalOffRoad && EnsureGraph())
   {
     // On the goal's side of the street, as the route leads: not passing it
     // the other way.
@@ -677,7 +755,25 @@ void FServerMission::TickDriving(ACarlaWheeledVehicle &Car, FServerDriveReport &
   if (EnsureGraph())
   {
     const FVector Forward = Car.GetActorForwardVector();
-    bNoRoute = !RouteFrom(FindCarStarts(Location, Forward), Next, Points, nullptr);
+    // From the car: off the road (in the lot), the line starts at the car.
+    // So too when the leg leaves an off-road waypoint (or an off-road start):
+    // the car reaching one by the lot's entrance is near a lane, and the leg
+    // on to the next off-road point was routed by the road, round the lot.
+    const bool bLeavesOffRoad = (Target > 0 && OffRoad.IsValidIndex(Target - 1) && OffRoad[Target - 1]) ||
+        (Target == 0 && bHasStart && IsOffRoad(StartPose.GetLocation(), StartPose.GetRotation().GetForwardVector()));
+    const bool bCarOffRoad = bLeavesOffRoad || IsOffRoad(Location, Forward);
+    // An off-road line starts just ahead of the car's front, on the ground:
+    // from its centre the first metres were hidden under it, and which way it
+    // pointed was hard to see.
+    FVector From = Location;
+    if (bCarOffRoad)
+    {
+      const FVector Ahead = FVector(Forward.X, Forward.Y, 0.0f).GetSafeNormal();
+      From = Location + Ahead * (Car.GetVehicleBoundingBoxExtent().X + MissionLineFrontGap);
+      From.Z = GroundHeight(From);
+    }
+    bNoRoute = !BuildLeg(From, Forward, bCarOffRoad, bCarOffRoad ? TArray<int32>() : FindCarStarts(Location, Forward),
+        Target, Points, nullptr);
     // Not under or behind the car.
     int32 Trim = 0;
     while (Trim < 5 && Points.Num() - Trim > 2 &&
@@ -878,6 +974,36 @@ bool FServerMission::MouseOnRoad(APlayerController &Controller, FVector &OutLoca
   return SnapToRoad(Point, OutLocation);
 }
 
+bool FServerMission::MouseOnGround(APlayerController &Controller, FVector &OutLocation) const
+{
+  float MouseX = 0.0f;
+  float MouseY = 0.0f;
+  FVector Origin;
+  FVector Direction;
+  if (!Controller.GetMousePosition(MouseX, MouseY) ||
+      !Controller.DeprojectScreenPositionToWorld(MouseX, MouseY, Origin, Direction))
+  {
+    return false;
+  }
+  FHitResult Hit;
+  const FCollisionQueryParams Params(SCENE_QUERY_STAT(ServerMissionPickGround), true);
+  UWorld *World = Episode.GetWorld();
+  if (World != nullptr && World->LineTraceSingleByChannel(Hit, Origin, Origin + Direction * 1.0e7f, ECC_Visibility, Params))
+  {
+    OutLocation = Hit.ImpactPoint;
+  }
+  else if (FMath::Abs(Direction.Z) > 1.0e-3f)
+  {
+    OutLocation = Origin + Direction * ((Focus.Z - Origin.Z) / Direction.Z);
+  }
+  else
+  {
+    return false;
+  }
+  OutLocation.Z = GroundHeight(OutLocation);
+  return true;
+}
+
 int32 FServerMission::PickWaypoint(APlayerController &Controller) const
 {
   float MouseX = 0.0f;
@@ -964,22 +1090,29 @@ void FServerMission::TickPlanner(APlayerController &Controller, float DeltaSecon
   {
     const int32 Pick = PickWaypoint(Controller);
     FVector Location;
+    // Ctrl+click: an off-road waypoint (a parking lot), where clicked.
+    const bool bOffRoadClick = Down(EKeys::LeftControl, EKeys::RightControl);
     if (Pick != INDEX_NONE)
     {
       Selected = Pick;
       bDragging = true;
       bDragMoved = false;
     }
-    else if (MouseOnRoad(Controller, Location))
+    else if (bOffRoadClick ? MouseOnGround(Controller, Location) : MouseOnRoad(Controller, Location))
     {
       Waypoints.Add(Location);
+      OffRoad.Add(bOffRoadClick);
       Selected = Waypoints.Num() - 1;
       bPlanDirty = true;
       Save();
+      if (bOffRoadClick)
+      {
+        Popup(TEXT("Off-road waypoint added"), FColor::Green, 1.5);
+      }
     }
     else
     {
-      Popup(TEXT("Click on a road"), FColor::Orange, 1.5);
+      Popup(bOffRoadClick ? TEXT("Click on the ground") : TEXT("Click on a road (Ctrl+click: off-road)"), FColor::Orange, 1.5);
     }
   }
   else if (bDragging)
@@ -993,7 +1126,8 @@ void FServerMission::TickPlanner(APlayerController &Controller, float DeltaSecon
         Save();
       }
     }
-    else if (Waypoints.IsValidIndex(Selected) && MouseOnRoad(Controller, Location) &&
+    else if (Waypoints.IsValidIndex(Selected) &&
+        (OffRoad.IsValidIndex(Selected) && OffRoad[Selected] ? MouseOnGround(Controller, Location) : MouseOnRoad(Controller, Location)) &&
         FVector::Dist(Location, Waypoints[Selected]) > 20.0f)
     {
       Waypoints[Selected] = Location;
@@ -1003,6 +1137,10 @@ void FServerMission::TickPlanner(APlayerController &Controller, float DeltaSecon
   }
   const auto Remove = [this](int32 Index) {
     Waypoints.RemoveAt(Index);
+    if (OffRoad.IsValidIndex(Index))
+    {
+      OffRoad.RemoveAt(Index);
+    }
     Selected = Waypoints.Num() == 0 ? INDEX_NONE : FMath::Min(Index, Waypoints.Num() - 1);
     bDragging = false;
     bPlanDirty = true;
@@ -1052,8 +1190,32 @@ void FServerMission::TickPlanner(APlayerController &Controller, float DeltaSecon
   {
     Remove(Waypoints.IsValidIndex(Selected) ? Selected : Waypoints.Num() - 1);
   }
+  // O: the selected waypoint off the road (where it is), or back on it
+  // (snapped to the nearest lane).
+  if (Pressed(Controller, EKeys::O) && Waypoints.IsValidIndex(Selected) && OffRoad.IsValidIndex(Selected))
+  {
+    FVector Snapped;
+    if (!OffRoad[Selected])
+    {
+      OffRoad[Selected] = true;
+      Popup(TEXT("Waypoint off the road"), FColor::Green, 1.5);
+    }
+    else if (SnapToRoad(Waypoints[Selected], Snapped))
+    {
+      OffRoad[Selected] = false;
+      Waypoints[Selected] = Snapped;
+      Popup(TEXT("Waypoint on the road"), FColor::Green, 1.5);
+    }
+    else
+    {
+      Popup(TEXT("No road near enough to put it on"), FColor::Orange, 2.0);
+    }
+    bPlanDirty = true;
+    Save();
+  }
   if (Pressed(Controller, EKeys::Comma) && Waypoints.IsValidIndex(Selected) && Selected > 0)
   {
+    OffRoad.Swap(Selected, Selected - 1);
     Waypoints.Swap(Selected, Selected - 1);
     --Selected;
     bPlanDirty = true;
@@ -1061,6 +1223,7 @@ void FServerMission::TickPlanner(APlayerController &Controller, float DeltaSecon
   }
   if (Pressed(Controller, EKeys::Period) && Waypoints.IsValidIndex(Selected) && Selected + 1 < Waypoints.Num())
   {
+    OffRoad.Swap(Selected, Selected + 1);
     Waypoints.Swap(Selected, Selected + 1);
     ++Selected;
     bPlanDirty = true;
@@ -1071,6 +1234,7 @@ void FServerMission::TickPlanner(APlayerController &Controller, float DeltaSecon
     if (Now - ClearPromptTime <= MissionClearConfirmSeconds)
     {
       Waypoints.Reset();
+      OffRoad.Reset();
       Selected = INDEX_NONE;
       bPlanDirty = true;
       ClearPromptTime = -1000.0;
@@ -1108,24 +1272,36 @@ void FServerMission::UpdatePlanLegs()
   PlanLegOk.Reset();
   const bool bGraph = EnsureGraph();
   TArray<int32> Starts;
-  if (bGraph)
+  // The first leg leaves from the car (or the mission's start), which may be
+  // in the parking lot.
+  FVector From = CarLocation;
+  FVector FromForward = CarForward;
+  bool bFromOffRoad = bGraph && IsOffRoad(CarLocation, CarForward);
+  if (bGraph && !bFromOffRoad)
   {
     Starts = FindCarStarts(CarLocation, CarForward);
   }
-  for (const FVector &Waypoint : Waypoints)
+  for (int32 Index = 0; Index < Waypoints.Num(); ++Index)
   {
+    const FVector &Waypoint = Waypoints[Index];
     TArray<FVector> Points;
     int32 End = INDEX_NONE;
-    const bool bOk = bGraph && RouteFrom(Starts, Waypoint, Points, &End);
+    const bool bOk = bGraph && BuildLeg(From, FromForward, bFromOffRoad, Starts, Index, Points, &End);
     PlanLegOk.Add(bOk);
     PlanLegs.Add(MoveTemp(Points));
     // The next leg leaves from where this one arrived (or, without a route,
-    // from the waypoint's own lane).
+    // from the waypoint's own lane); from an off-road waypoint, from it.
     Starts.Reset();
-    const int32 From = bOk ? End : (bGraph ? Graph.FindGoalLane(Waypoint, Radius) : INDEX_NONE);
-    if (From != INDEX_NONE)
+    bFromOffRoad = OffRoad.IsValidIndex(Index) && OffRoad[Index];
+    FromForward = (Waypoint - From).GetSafeNormal2D();
+    From = Waypoint;
+    if (!bFromOffRoad)
     {
-      Starts.Add(From);
+      const int32 Leave = bOk && End != INDEX_NONE ? End : (bGraph ? Graph.FindGoalLane(Waypoint, Radius) : INDEX_NONE);
+      if (Leave != INDEX_NONE)
+      {
+        Starts.Add(Leave);
+      }
     }
   }
 }
@@ -1301,7 +1477,8 @@ void FServerMission::Draw(UCanvas &Canvas, float ViewWidth, float Y)
 
   if (bPlanning)
   {
-    const FString Help = TEXT("click a road: add    drag: move    right-click: delete    , . : reorder selected    "
+    const FString Help = TEXT("click a road: add    Ctrl+click: add off-road (parking lot)    O: selected on/off road    drag: move    "
+        "right-click: delete    , . : reorder selected    "
         "Backspace: delete selected    Delete twice: clear    wheel or + -: zoom    WASD: pan (Shift: fast)\n"
         "events at the cursor:  L: red light    H: pedestrians from the left, Shift+H: from the right (hidden by that A-pillar)    right-click: delete");
     Canvas.SetDrawColor(FColor::White);
@@ -1322,7 +1499,9 @@ void FServerMission::Draw(UCanvas &Canvas, float ViewWidth, float Y)
       const FVector Center = Canvas.Project(Waypoints[Index]);
       const FVector Edge = Canvas.Project(Waypoints[Index] + FVector(Radius, 0.0f, 0.0f));
       const float Pixels = FMath::Max(FVector2D::Distance(FVector2D(Center), FVector2D(Edge)), 10.0f);
-      const FLinearColor Color = Index == Selected ? FLinearColor::Yellow : FLinearColor(0.1f, 1.0f, 0.25f);
+      const bool bOffRoadPoint = OffRoad.IsValidIndex(Index) && OffRoad[Index];
+      const FLinearColor Color = Index == Selected ? FLinearColor::Yellow :
+          (bOffRoadPoint ? FLinearColor(0.3f, 0.7f, 1.0f) : FLinearColor(0.1f, 1.0f, 0.25f));
       constexpr int32 Segments = 32;
       for (int32 Segment = 0; Segment < Segments; ++Segment)
       {
@@ -1336,7 +1515,8 @@ void FServerMission::Draw(UCanvas &Canvas, float ViewWidth, float Y)
         // No legal route: a red line where the leg should be.
         Canvas.K2_DrawLine(FVector2D(Previous), FVector2D(Center), 3.0f, FLinearColor::Red);
       }
-      const FString Number = FString::FromInt(Index + 1);
+      // An off-road waypoint (a parking lot): "P" and its number.
+      const FString Number = bOffRoadPoint ? FString::Printf(TEXT("P%d"), Index + 1) : FString::FromInt(Index + 1);
       Canvas.StrLen(Font, Number, TextWidth, TextHeight);
       const float NumberScale = 1.8f;
       Canvas.SetDrawColor(Color.ToFColor(true));

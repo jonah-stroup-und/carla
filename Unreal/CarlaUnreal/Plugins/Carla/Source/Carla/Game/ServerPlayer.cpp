@@ -143,6 +143,9 @@ void FServerPlayerSettings::ConfigureWindowFromCommandLine()
 namespace
 {
   /// Keyboard steering ramps, so a tap is a small correction.
+  /// Vehicles this near the mission start (cm) are removed when the car is
+  /// put there: a car's length and a little.
+  constexpr float StartClearRadius = 600.0f;
   constexpr float SteerAttackPerSecond = 2.0f;
   constexpr float SteerReleasePerSecond = 5.0f;
   /// Steering available at and above this speed, as a fraction of full lock.
@@ -1405,10 +1408,39 @@ private:
   }
 
   /// Puts the car at Pose, at rest, in drive.
+  /// Other vehicles where the car is about to be put (a respawn or a restart
+  /// at the mission's start) go: it was put on top of a traffic car standing
+  /// there. The server traffic replaces them (carla.TrafficCars), away from
+  /// the driver.
+  void ClearStartArea(const ACarlaWheeledVehicle &Car, const FVector &Location)
+  {
+    TArray<FCarlaActor::IdType> InTheWay;
+    for (const auto &Pair : Episode.GetActorRegistry())
+    {
+      const FCarlaActor &View = *Pair.Value.Get();
+      const AActor *Actor = View.GetActor();
+      if (View.GetActorType() != FCarlaActor::ActorType::Vehicle || View.IsDormant() || !IsValid(Actor) || Actor == &Car)
+      {
+        continue;
+      }
+      const FVector Other = Actor->GetActorLocation();
+      if (FVector::Dist2D(Other, Location) < StartClearRadius && FMath::Abs(Other.Z - Location.Z) < 300.0f)
+      {
+        InTheWay.Add(View.GetActorId());
+      }
+    }
+    for (const FCarlaActor::IdType Id : InTheWay)
+    {
+      UE_LOG(LogCarlaServerPlayer, Log, TEXT("Server player: vehicle %u removed from the mission start"), Id);
+      Episode.DestroyActor(Id);
+    }
+  }
+
   void PlaceCar(ACarlaWheeledVehicle &Car, const FTransform &Pose)
   {
     const FRotator Yaw(0.0f, Pose.Rotator().Yaw, 0.0f);
     const FVector From = Car.GetActorLocation();
+    ClearStartArea(Car, Pose.GetLocation());
     // As set_transform does: TeleportPhysics (ResetPhysics leaves the Chaos
     // body where it was, which puts the car back next step).
     const bool bMoved = Car.SetActorTransform(FTransform(Yaw, Pose.GetLocation() + FVector(0.0f, 0.0f, 30.0f)), false, nullptr, ETeleportType::TeleportPhysics);

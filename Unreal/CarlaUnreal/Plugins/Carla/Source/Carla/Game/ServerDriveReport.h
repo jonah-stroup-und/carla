@@ -127,6 +127,10 @@ public:
   /// A solid lane line is under the car (for the wheel's rumble strip).
   bool IsOnSolidLine() const { return bOnSolidLine; }
 
+  /// Lane line checks off (no "Crossed solid line", lane change or rumble):
+  /// on a mission leg into or out of a parking lot, across the road's edge.
+  void SetLaneChecksSuspended(bool bSuspended) { bLaneChecksSuspended = bSuspended; }
+
   /// The mph a limit of LimitKmh is posted as: snapped to the nearest 5.
   static float PostedMph(float LimitKmh);
 
@@ -226,6 +230,7 @@ private:
   /// whether this time has been counted.
   bool bScoring = false;
   bool bOnSolidLine = false;
+  bool bLaneChecksSuspended = false;
   bool bSolidLineCounted = false;
   double SolidLineSince = 0.0;
 

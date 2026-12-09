@@ -127,11 +127,31 @@ private:
   bool SnapToRoad(const FVector &Location, FVector &OutLocation) const;
   float GroundHeight(const FVector &Location) const;
   float NodeGroundHeight(int32 Node);
-  bool RouteFrom(const TArray<int32> &Starts, const FVector &Target, TArray<FVector> &OutPoints, int32 *OutEnd);
+  bool RouteFrom(const TArray<int32> &Starts, const FVector &Target, TArray<FVector> &OutPoints, int32 *OutEnd,
+      float GoalRadius = -1.0f);
 
   /// Where the car's route starts (FServerRoadGraph::FindStarts), looking
   /// further afield when it is off the road.
   TArray<int32> FindCarStarts(const FVector &Location, const FVector &Forward) const;
+
+  /// Whether a car at Location heading along Forward is off the road (no
+  /// lane near it going its way): in a parking lot, say.
+  bool IsOffRoad(const FVector &Location, const FVector &Forward) const;
+
+  /// One leg of the route, to waypoint To, from From: the car, or the
+  /// waypoint before (bFromOffRoad when it is off the road; else Starts are
+  /// where it left the road graph). Off-road ends join the road graph at
+  /// the nearest lane within MissionOffRoadReach, by a straight line; two
+  /// off-road ends are joined straight. False when no route.
+  bool BuildLeg(const FVector &From, const FVector &FromForward, bool bFromOffRoad, const TArray<int32> &Starts,
+      int32 To, TArray<FVector> &OutPoints, int32 *OutEnd);
+
+  /// Whether the leg to Target (from the car or the waypoint before)
+  /// touches an off-road waypoint: lane line checks are off on it.
+  bool IsOffRoadLeg() const;
+
+  /// The ground under the mouse, for an off-road waypoint.
+  bool MouseOnGround(APlayerController &Controller, FVector &OutLocation) const;
 
   // Driving
   void TickDriving(ACarlaWheeledVehicle &Car, FServerDriveReport &Report, const FServerPillars *Pillars, float DeltaSeconds);
@@ -163,6 +183,9 @@ private:
 
   // The mission
   TArray<FVector> Waypoints; // cm
+  /// Per waypoint: off the road (in a parking lot), placed where clicked and
+  /// reached by a straight line from the nearest lane.
+  TArray<bool> OffRoad;
   float Radius = 600.0f;     // cm
   int32 PointsPerWaypoint = 100;
   TArray<TPair<FString, int32>> Penalties;
