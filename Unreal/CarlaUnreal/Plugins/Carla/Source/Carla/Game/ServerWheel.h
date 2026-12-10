@@ -41,7 +41,15 @@ enum class EServerWheelAction : uint8
 ///
 ///   "vendor":   USB vendor id, hex (default "0EB7", Fanatec); "" for any
 ///               joystick
-///   "steer":    { "axis": "x", "invert": false, "deadzone": 0, "gamma": 1, "gain": 1 }
+///   "steer":    { "axis": "x", "invert": false, "deadzone": 0, "gamma": 1, "gain": 1,
+///                 "rotation_deg": 900, "ratio": 15 }
+///               rotation_deg: the base's lock-to-lock (as set on it);
+///               ratio: wheel degrees per road-wheel degree (a car's is
+///               about 15). Both set, the wheel steers like a steering
+///               rack; either 0 or absent, its full travel is full lock.
+///               "ratio_slow"/"ratio_fast" (with "slow_mph", default 15,
+///               and "fast_mph", default 60) vary the ratio with speed:
+///               quick for parking, slower on the highway.
 ///   "throttle": { "axis": "z", "invert": true, "deadzone": 0.02, "gamma": 1 }
 ///   "brake":    { "axis": "r", "invert": true, "deadzone": 0.02, "gamma": 1 }
 ///   "buttons":  { "<action>": [12, "pov_left", ...], ... }
@@ -70,6 +78,17 @@ public:
 
   /// -1 full left to 1 full right.
   float GetSteer() const;
+
+  /// What to multiply GetSteer() by for the car's steering, given its full
+  /// lock (road-wheel degrees): with "rotation_deg" and "ratio" set, the
+  /// wheel turns the road wheels one degree per "ratio" degrees, like a
+  /// steering rack (clamp the product to -1..1); else 1, the wheel's full
+  /// travel being the car's full lock.
+  float GetSteerScale(float MaxSteerAngleDeg, float SpeedMph) const;
+
+  /// The steering ratio in use at SpeedMph: "ratio", or blended from
+  /// "ratio_slow" (up to "slow_mph") to "ratio_fast" (from "fast_mph").
+  float GetSteerRatio(float SpeedMph) const;
 
   /// 0 released to 1 fully pressed.
   float GetThrottle() const;

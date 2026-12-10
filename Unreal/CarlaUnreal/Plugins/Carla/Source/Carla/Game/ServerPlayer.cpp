@@ -1279,8 +1279,30 @@ private:
     const float Stick = Analog(Controller, EKeys::Gamepad_LeftX);
     if (Wheel->IsConnected())
     {
-      // A wheel steers one to one: its lock-to-lock is set on the base.
-      Steer = Wheel->GetSteer();
+      // A wheel steers one to one (its full travel the car's full lock), or,
+      // with "rotation_deg" and "ratio" in ServerWheel.json, like a steering
+      // rack: one road-wheel degree per "ratio" wheel degrees.
+      // The ratio may vary with speed ("ratio_slow"/"ratio_fast").
+      const float MaxSteerAngle = Vehicle->GetMaximumSteerAngle();
+      const float SpeedMph = SpeedKmh / FServerDriveReport::KmhPerMph;
+      const float Scale = Wheel->GetSteerScale(MaxSteerAngle, SpeedMph);
+      Steer = FMath::Clamp(Wheel->GetSteer() * Scale, -1.0f, 1.0f);
+      // Logged when the settings change: the ratio standing still and fast.
+      const float RatioSlow = Wheel->GetSteerRatio(0.0f);
+      const float RatioFast = Wheel->GetSteerRatio(200.0f);
+      if (RatioSlow != LoggedRatioSlow || RatioFast != LoggedRatioFast || MaxSteerAngle != LoggedMaxSteer)
+      {
+        LoggedRatioSlow = RatioSlow;
+        LoggedRatioFast = RatioFast;
+        LoggedMaxSteer = MaxSteerAngle;
+        const float SlowScale = Wheel->GetSteerScale(MaxSteerAngle, 0.0f);
+        const float FastScale = Wheel->GetSteerScale(MaxSteerAngle, 200.0f);
+        UE_LOG(LogCarlaServerPlayer, Log,
+            TEXT("Server player: car's full lock %.1f deg; the wheel's full travel turns the road wheels %.1f deg slow, "
+                 "%.1f deg fast (ratio %.1f:1 slow, %.1f:1 fast%s)"),
+            MaxSteerAngle, MaxSteerAngle * FMath::Min(SlowScale, 1.0f), MaxSteerAngle * FMath::Min(FastScale, 1.0f),
+            RatioSlow, RatioFast, SlowScale == 1.0f && FastScale == 1.0f ? TEXT("; no ratio set: full travel = full lock") : TEXT(""));
+      }
     }
     else if (Stick != 0.0f)
     {
@@ -1860,6 +1882,9 @@ private:
   FColor HudColor = FColor::White;
   /// The speedometer; -1 hides it (the mission planner is open).
   float HudSpeedMph = -1.0f;
+  float LoggedRatioSlow = -1.0f;
+  float LoggedRatioFast = -1.0f;
+  float LoggedMaxSteer = -1.0f;
   double PerfStart = 0.0;
   int32 PerfFrames = 0;
   double PerfGameSeconds = 0.0;

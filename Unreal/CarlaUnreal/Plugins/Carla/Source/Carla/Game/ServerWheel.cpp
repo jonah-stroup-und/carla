@@ -119,6 +119,17 @@ namespace
     float DeadZone = 0.0f;
     float Gamma = 1.0f;
     float Gain = 1.0f;
+    /// Steering only: the base's lock-to-lock rotation (degrees) and the
+    /// steering ratio (wheel degrees per road-wheel degree); 0: not set, the
+    /// wheel's full travel is the car's full lock.
+    float RotationDeg = 0.0f;
+    float Ratio = 0.0f;
+    /// Speed-variable ratio: RatioSlow up to SlowMph, RatioFast from FastMph,
+    /// blended between (both 0: the fixed Ratio).
+    float RatioSlow = 0.0f;
+    float RatioFast = 0.0f;
+    float SlowMph = 15.0f;
+    float FastMph = 60.0f;
   };
 
   struct FServerWheelMapping
@@ -225,6 +236,30 @@ namespace
     if ((*Object)->TryGetNumberField(TEXT("gain"), Number))
     {
       Out.Gain = FMath::Clamp(static_cast<float>(Number), 0.1f, 10.0f);
+    }
+    if ((*Object)->TryGetNumberField(TEXT("rotation_deg"), Number))
+    {
+      Out.RotationDeg = FMath::Clamp(static_cast<float>(Number), 0.0f, 3600.0f);
+    }
+    if ((*Object)->TryGetNumberField(TEXT("ratio"), Number))
+    {
+      Out.Ratio = FMath::Clamp(static_cast<float>(Number), 0.0f, 50.0f);
+    }
+    if ((*Object)->TryGetNumberField(TEXT("ratio_slow"), Number))
+    {
+      Out.RatioSlow = FMath::Clamp(static_cast<float>(Number), 0.0f, 50.0f);
+    }
+    if ((*Object)->TryGetNumberField(TEXT("ratio_fast"), Number))
+    {
+      Out.RatioFast = FMath::Clamp(static_cast<float>(Number), 0.0f, 50.0f);
+    }
+    if ((*Object)->TryGetNumberField(TEXT("slow_mph"), Number))
+    {
+      Out.SlowMph = FMath::Clamp(static_cast<float>(Number), 0.0f, 200.0f);
+    }
+    if ((*Object)->TryGetNumberField(TEXT("fast_mph"), Number))
+    {
+      Out.FastMph = FMath::Clamp(static_cast<float>(Number), 0.0f, 200.0f);
     }
   }
 
@@ -491,6 +526,29 @@ public:
   bool IsConnected() const { return Active != INDEX_NONE; }
 
   float GetSteer() const { return Steer; }
+  float GetSteerRatio(float SpeedMph) const
+  {
+    const FServerWheelAxisMap &Axis = Config.Steer;
+    if (Axis.RatioSlow > 0.0f && Axis.RatioFast > 0.0f)
+    {
+      // Quick at parking speed, slower on the highway, blended between.
+      const float Span = FMath::Max(Axis.FastMph - Axis.SlowMph, 1.0f);
+      const float Blend = FMath::Clamp((FMath::Abs(SpeedMph) - Axis.SlowMph) / Span, 0.0f, 1.0f);
+      return FMath::Lerp(Axis.RatioSlow, Axis.RatioFast, Blend);
+    }
+    return Axis.Ratio;
+  }
+  float GetSteerScale(float MaxSteerAngleDeg, float SpeedMph) const
+  {
+    // Half the base's rotation each way, turned into road-wheel degrees by
+    // the ratio, as a share of the car's full lock.
+    const float Ratio = GetSteerRatio(SpeedMph);
+    if (Config.Steer.RotationDeg <= 0.0f || Ratio <= 0.0f || MaxSteerAngleDeg <= 0.0f)
+    {
+      return 1.0f;
+    }
+    return 0.5f * Config.Steer.RotationDeg / Ratio / MaxSteerAngleDeg;
+  }
   float GetThrottle() const { return Throttle; }
   float GetBrake() const { return Brake; }
 
@@ -698,6 +756,8 @@ void FServerWheel::Poll() { Impl->Poll(); }
 bool FServerWheel::IsConnected() const { return Impl->IsConnected(); }
 
 float FServerWheel::GetSteer() const { return Impl->GetSteer(); }
+float FServerWheel::GetSteerScale(float MaxSteerAngleDeg, float SpeedMph) const { return Impl->GetSteerScale(MaxSteerAngleDeg, SpeedMph); }
+float FServerWheel::GetSteerRatio(float SpeedMph) const { return Impl->GetSteerRatio(SpeedMph); }
 
 float FServerWheel::GetThrottle() const { return Impl->GetThrottle(); }
 
