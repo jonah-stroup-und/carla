@@ -70,6 +70,15 @@ public:
   /// Samples the vehicle; call once per world tick.
   void Tick();
 
+  /// Recording, one pair of files per mission run: BeginRecording at the
+  /// mission's start opens new files (drive_<date>_<time>), with
+  /// the clock and distance from zero; EndRecording closes them, adding
+  /// Reason as the last row when not empty (a restart before the end, say).
+  /// Outside a run nothing is recorded and no file is written.
+  void BeginRecording();
+  void EndRecording(const FString &Reason);
+  bool IsRecording() const { return bRecording; }
+
   int32 GetViolationCount() const { return ViolationCount; }
 
   /// Game time of the last lane change made with a turn signal on, or a
@@ -190,6 +199,9 @@ private:
 
   FString SummaryPath;
   FString EverythingPath;
+  /// Recording a mission run (BeginRecording), and the car, for its first row.
+  bool bRecording = false;
+  FString VehicleDescription;
   FDateTime StartWall;
   double StartTime = 0.0;
   double LastSample = 0.0;

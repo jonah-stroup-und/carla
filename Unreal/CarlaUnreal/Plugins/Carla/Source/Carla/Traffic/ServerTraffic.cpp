@@ -442,13 +442,48 @@ public:
     }
 
     World->SetFrameTime(DeltaSeconds);
-    TopUpVehicles();
-    UpdateHybridPhysics();
-    TickBubble();
-    TrafficManager->Step();
-    DiagnoseStillCars();
-    DrawCityBubble();
+    const double T0 = FPlatformTime::Seconds();
+    {
+      TRACE_CPUPROFILER_EVENT_SCOPE_STR("CarlaServer.Traffic.TopUpAndBubble");
+      TopUpVehicles();
+      UpdateHybridPhysics();
+      TickBubble();
+    }
+    const double T1 = FPlatformTime::Seconds();
+    {
+      TRACE_CPUPROFILER_EVENT_SCOPE_STR("CarlaServer.Traffic.ManagerStep");
+      TrafficManager->Step();
+    }
+    const double T2 = FPlatformTime::Seconds();
+    {
+      TRACE_CPUPROFILER_EVENT_SCOPE_STR("CarlaServer.Traffic.Diagnostics");
+      DiagnoseStillCars();
+      DrawCityBubble();
+    }
+    const double T3 = FPlatformTime::Seconds();
+    // Where the traffic's time goes, in the log every 10 s of real time.
+    ++PerfTicks;
+    PerfBubble += T1 - T0;
+    PerfStep += T2 - T1;
+    PerfDiag += T3 - T2;
+    if (PerfLogAt == 0.0)
+    {
+      PerfLogAt = T3 + 10.0;
+    }
+    else if (T3 >= PerfLogAt)
+    {
+      UE_LOG(LogCarlaServerTraffic, Log,
+          TEXT("Server traffic: per tick (ms) top-up and bubble %.2f, Traffic Manager step %.2f, diagnostics %.2f; %d ticks"),
+          1000.0 * PerfBubble / PerfTicks, 1000.0 * PerfStep / PerfTicks, 1000.0 * PerfDiag / PerfTicks, PerfTicks);
+      PerfLogAt = T3 + 10.0;
+      PerfTicks = 0;
+      PerfBubble = PerfStep = PerfDiag = 0.0;
+    }
   }
+
+  double PerfLogAt = 0.0;
+  int32 PerfTicks = 0;
+  double PerfBubble = 0.0, PerfStep = 0.0, PerfDiag = 0.0;
 
   FString DescribeCar(uint32 Id) const
   {
@@ -834,6 +869,32 @@ private:
     const float SpeedCm = (LimitKmh > 0.0f ? LimitKmh : 50.0f) / 3.6f * 100.0f * 0.9f;
     View.SetActorTargetVelocity(Spot.GetRotation().GetForwardVector() * SpeedCm);
     View.SetActorTargetAngularVelocity(FVector::ZeroVector);
+    LogPlacement(View.GetActorId(), Spot, Hero);
+  }
+
+  /// DIAG: where a car was placed ahead of the driver, facing which way, on
+  /// which lane and that lane's way, and the driver's position and lane then
+  /// (to tell a car placed facing the wrong way from one turning round after).
+  void LogPlacement(uint32 Id, const FTransform &Spot, const ACarlaWheeledVehicle &Hero)
+  {
+    if (RoadMap == nullptr)
+    {
+      return;
+    }
+    const auto Describe = [this](const FVector &Location, float Yaw) {
+      const auto Lane = RoadMap->GetWaypoint(carla::geom::Location(Location));
+      if (!Lane.has_value())
+      {
+        return FString::Printf(TEXT("(%.1f, %.1f) facing %.0f, no driving lane"), Location.X / 100.0f, Location.Y / 100.0f, Yaw);
+      }
+      const float LaneYaw = RoadMap->ComputeTransform(*Lane).rotation.yaw;
+      const float Off = FMath::Abs(FMath::FindDeltaAngleDegrees(Yaw, LaneYaw));
+      return FString::Printf(TEXT("(%.1f, %.1f) facing %.0f, road %u lane %d going %.0f (%.0f deg off)%s"),
+          Location.X / 100.0f, Location.Y / 100.0f, Yaw, Lane->road_id, Lane->lane_id, LaneYaw, Off,
+          Off > 90.0f ? TEXT(" WRONG WAY") : TEXT(""));
+    };
+    UE_LOG(LogCarlaServerTraffic, Log, TEXT("DIAG placed ahead: car %u at %s; driver at %s"), Id,
+        *Describe(Spot.GetLocation(), Spot.Rotator().Yaw), *Describe(Hero.GetActorLocation(), Hero.GetActorRotation().Yaw));
   }
 
   // ---------------------------------------------------------------------------

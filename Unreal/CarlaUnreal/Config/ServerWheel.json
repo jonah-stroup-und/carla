@@ -1,6 +1,6 @@
 {
   "vendor": "0EB7",
-  "steer":    { "axis": "x", "invert": false, "deadzone": 0.00, "gamma": 1.0, "gain": 1.0, "rotation_deg": 900, "ratio": 12, "ratio_slow": 7, "ratio_fast": 14, "slow_mph": 15, "fast_mph": 60 },
+  "steer":    { "axis": "x", "invert": false, "deadzone": 0.02, "gamma": 1.0, "gain": 1.0, "rotation_deg": 900, "ratio": 12, "ratio_slow": 7, "ratio_fast": 14, "slow_mph": 15, "fast_mph": 60 },
   "throttle": { "axis": "z", "invert": true, "deadzone": 0.02, "gamma": 0.8 },
   "brake":    { "axis": "r", "invert": true, "deadzone": 0.02, "gamma": 0.8, "gain": 1.5 },
   "buttons": {

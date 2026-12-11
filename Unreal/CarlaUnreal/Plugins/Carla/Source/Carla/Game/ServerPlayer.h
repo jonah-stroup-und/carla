@@ -29,9 +29,10 @@ class UCarlaEpisode;
 ///   -server-player-pitch=DEG       interior view pitch, degrees up (default 2,
 ///                                  so the rear-view mirror is in frame);
 ///                                  Page Up / Page Down adjust it while driving
-///   -server-dlss[=MODE]            upscale the window with DLSS Super Resolution:
-///                                  dlaa, quality (the default), balanced,
-///                                  performance, or off (Unreal's TSR)
+///   -server-dlss=MODE              the window's upscaler: dlaa (DLSS at full
+///                                  resolution, the default, also without the
+///                                  flag), quality, balanced, performance, or
+///                                  off (Unreal's TSR)
 ///   -server-blind-spot=MODE        the blind-spot monitor: off (the
 ///                                  default), visual (an indicator in each side
 ///                                  mirror) or audio (the indicator, and a chime on

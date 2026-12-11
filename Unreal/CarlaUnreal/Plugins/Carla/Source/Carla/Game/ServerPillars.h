@@ -69,12 +69,20 @@ public:
   {
     int32 Side = Left;
     TWeakObjectPtr<AActor> Actor;
+    /// Detected by the pillar's lidar (with this many returns on it), rather
+    /// than hidden by the pillar's outline from the driver's eye.
+    bool bSensor = false;
+    int32 Returns = 0;
   };
 
   /// Looks for hidden road users and lights the pillars; call once per frame.
-  /// Returns the pedestrians and cyclists that went behind a pillar this
-  /// frame (each at most once every few seconds), whatever the mode, for the
-  /// drive report.
+  /// Two detectors run side by side: each pillar's simulated lidar
+  /// (Config/ServerPillarSensors.json, scanning at its own rate), which
+  /// lights the pillar by default as a real car's sensor would, and the
+  /// pillar's outline from the driver's eye, the ground truth of what it
+  /// hides. Returns the pedestrians and cyclists each newly finds this frame
+  /// (each at most once every few seconds), whatever the mode, for the drive
+  /// report.
   TArray<FHidden> Tick(float DeltaSeconds);
 
   /// How bright the side's light is now, 0 to 1 (0 in Off mode).

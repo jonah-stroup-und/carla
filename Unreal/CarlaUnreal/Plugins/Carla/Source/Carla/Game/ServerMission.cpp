@@ -622,6 +622,12 @@ void FServerMission::Tick(APlayerController &Controller, ACarlaWheeledVehicle &C
   if (&Report != LastReport)
   {
     // A new drive (the car was respawned): count its violations from now.
+    // Mid-mission, the rest of the run is recorded in new files.
+    if (LastReport != nullptr && bActive && bStarted && !bComplete && !bPlanning)
+    {
+      Report.BeginRecording();
+      Report.AddInfo(TEXT("Mission continued after the car respawned"), FPaths::GetBaseFilename(Path), nullptr);
+    }
     LastReport = &Report;
     ReportCursor = Report.GetEventCount();
     Events->Reset();
@@ -633,6 +639,7 @@ void FServerMission::Tick(APlayerController &Controller, ACarlaWheeledVehicle &C
     NextReloadCheck = Wall + MissionReloadInterval;
     if (IFileManager::Get().GetTimeStamp(*Path) != FileStamp)
     {
+      Report.EndRecording(TEXT("Mission file changed: restarted before its end"));
       Load();
       Restart();
       bPlanDirty = true;
@@ -642,6 +649,8 @@ void FServerMission::Tick(APlayerController &Controller, ACarlaWheeledVehicle &C
   }
   if (bPlanning)
   {
+    // The planner opened mid-mission ends the run (leaving it restarts).
+    Report.EndRecording(TEXT("Planner opened before the mission's end"));
     ReportCursor = Report.GetEventCount(); // no penalties while planning
     TickPlanner(Controller, DeltaSeconds);
   }
@@ -678,6 +687,8 @@ void FServerMission::TickDriving(ACarlaWheeledVehicle &Car, FServerDriveReport &
   if (!bStarted)
   {
     bStarted = true;
+    // The run's own files, from here to the mission's end.
+    Report.BeginRecording();
     ReportCursor = Report.GetEventCount();
     Report.AddInfo(TEXT("Mission started"), FString::Printf(TEXT("%s, %d waypoints"),
         *FPaths::GetBaseFilename(Path), Waypoints.Num()), nullptr);
@@ -831,6 +842,12 @@ void FServerMission::ReachWaypoint(FServerDriveReport &Report)
     Popup(FString::Printf(TEXT("Waypoint %d of %d"), Target, Waypoints.Num()), FColor::Green, 3.0);
   }
   UpdateSummary(Report);
+  if (bComplete)
+  {
+    // The run's files are complete: nothing more is recorded until the
+    // next mission starts.
+    Report.EndRecording(FString());
+  }
 }
 
 void FServerMission::UpdateSummary(FServerDriveReport &Report) const

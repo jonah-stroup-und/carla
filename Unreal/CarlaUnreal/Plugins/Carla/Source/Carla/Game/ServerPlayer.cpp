@@ -94,10 +94,11 @@ FServerPlayerSettings FServerPlayerSettings::FromCommandLine()
   FParse::Value(CommandLine, TEXT("-server-player-camera="), Settings.Camera);
   FParse::Value(CommandLine, TEXT("-server-player-pitch="), Settings.InteriorPitch);
   Settings.InteriorPitch = FMath::Clamp(Settings.InteriorPitch, -30.0f, 30.0f);
-  if (!FParse::Value(CommandLine, TEXT("-server-dlss="), Settings.Dlss) &&
-      FParse::Param(CommandLine, TEXT("server-dlss")))
+  // DLAA unless asked otherwise (-server-dlss=quality|balanced|performance,
+  // or off for Unreal's TSR).
+  if (!FParse::Value(CommandLine, TEXT("-server-dlss="), Settings.Dlss))
   {
-    Settings.Dlss = TEXT("quality");
+    Settings.Dlss = TEXT("dlaa");
   }
   if (FParse::Value(CommandLine, TEXT("-server-surround="), Settings.SurroundFov))
   {
@@ -243,9 +244,9 @@ public:
       if (!bKnown)
       {
         UE_LOG(LogCarlaServerPlayer, Warning,
-            TEXT("Server player: unknown -server-dlss=%s (dlaa, quality, balanced, performance, off); using quality"),
+            TEXT("Server player: unknown -server-dlss=%s (dlaa, quality, balanced, performance, off); using dlaa"),
             *Settings.Dlss);
-        Upscaler = EUpscaler::Quality;
+        Upscaler = EUpscaler::Dlaa;
       }
       ApplyUpscaler();
     }
@@ -420,8 +421,9 @@ public:
       {
         PlaceCar(*Vehicle, Start);
       }
+      // A run cut short closes its files; the mission's next start opens new ones.
+      Report->EndRecording(TEXT("Mission restarted before its end"));
       Mission->Restart();
-      Report->AddInfo(Mission->IsActive() ? TEXT("Mission restarted") : TEXT("Back to the start (free drive)"), FString(), nullptr);
     }
     // N: the mission on (from the top, the car at its start) or off (free
     // drive, to get used to the car).
@@ -433,8 +435,8 @@ public:
       {
         PlaceCar(*Vehicle, Start);
       }
+      Report->EndRecording(TEXT("Mission switched off before its end"));
       Mission->SetActive(bOn);
-      Report->AddInfo(bOn ? TEXT("Mission on") : TEXT("Mission off (free drive)"), FString(), nullptr);
     }
     if (CheckQuit(*Controller))
     {
@@ -1413,9 +1415,19 @@ private:
     }
     for (const FServerPillars::FHidden &Hidden : Pillars->Tick(DeltaSeconds))
     {
-      Report->AddInfo(TEXT("Hidden by A-pillar"),
-          FString::Printf(TEXT("%s pillar, %s"), Hidden.Side == FServerPillars::Left ? TEXT("left") : TEXT("right"), DescribeWarning(Settings.Pillars)),
-          Hidden.Actor.Get());
+      const TCHAR *SideName = Hidden.Side == FServerPillars::Left ? TEXT("left") : TEXT("right");
+      if (Hidden.bSensor)
+      {
+        Report->AddInfo(TEXT("Detected by A-pillar sensor"),
+            FString::Printf(TEXT("%s pillar, %d returns, %s"), SideName, Hidden.Returns, DescribeWarning(Settings.Pillars)),
+            Hidden.Actor.Get());
+      }
+      else
+      {
+        Report->AddInfo(TEXT("Hidden by A-pillar"),
+            FString::Printf(TEXT("%s pillar, %s"), SideName, DescribeWarning(Settings.Pillars)),
+            Hidden.Actor.Get());
+      }
     }
   }
 

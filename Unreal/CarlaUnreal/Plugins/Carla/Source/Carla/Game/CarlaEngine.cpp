@@ -53,6 +53,8 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "PhysicsEngine/PhysicsSettings.h"
+#include "RenderTimer.h"
+#include "DynamicRHI.h"
 #include "SceneInterface.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
@@ -890,6 +892,49 @@ void FCarlaEngine::WaitForSecondaryEpisodes()
       (FPlatformTime::Seconds() - Start) * 1000.0);
 }
 
+/// Every 10 s of real time, the average frame (stat unit's game, draw and
+/// GPU times) and what the server player, traffic and walkers took of the
+/// game thread: to see where a frame goes.
+static void LogServerFrameBreakdown(double PlayerSeconds, double TrafficSeconds, double WalkersSeconds)
+{
+  static double LogAt = 0.0;
+  static int32 Frames = 0;
+  static double Player = 0.0, Traffic = 0.0, Walkers = 0.0, Game = 0.0, Draw = 0.0, Gpu = 0.0, Wall = 0.0;
+  static double LastWall = 0.0;
+  const double Now = FPlatformTime::Seconds();
+  if (LastWall > 0.0)
+  {
+    Wall += Now - LastWall;
+  }
+  LastWall = Now;
+  ++Frames;
+  Player += PlayerSeconds;
+  Traffic += TrafficSeconds;
+  Walkers += WalkersSeconds;
+  Game += FPlatformTime::ToMilliseconds(GGameThreadTime);
+  Draw += FPlatformTime::ToMilliseconds(GRenderThreadTime);
+  Gpu += FPlatformTime::ToMilliseconds(RHIGetGPUFrameCycles(0));
+  if (LogAt == 0.0)
+  {
+    LogAt = Now + 10.0;
+    return;
+  }
+  if (Now < LogAt || Frames == 0)
+  {
+    return;
+  }
+  UE_LOG(LogCarla, Log,
+      TEXT("Frame breakdown, last %d frames: %.1f ms a frame (%.1f fps); game thread %.1f ms, draw %.1f ms, GPU %.1f ms; "
+           "of the game thread: server player %.2f ms, traffic %.2f ms, walkers %.2f ms, the rest (engine: actors, physics, "
+           "animation) %.1f ms"),
+      Frames, 1000.0 * Wall / Frames, Frames / FMath::Max(Wall, 0.001), Game / Frames, Draw / Frames, Gpu / Frames,
+      1000.0 * Player / Frames, 1000.0 * Traffic / Frames, 1000.0 * Walkers / Frames,
+      Game / Frames - 1000.0 * (Player + Traffic + Walkers) / Frames);
+  LogAt = Now + 10.0;
+  Frames = 0;
+  Player = Traffic = Walkers = Game = Draw = Gpu = Wall = 0.0;
+}
+
 void FCarlaEngine::OnPreTick(UWorld *World, ELevelTick TickType, float DeltaSeconds)
 {
   TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
@@ -1032,18 +1077,27 @@ void FCarlaEngine::OnPreTick(UWorld *World, ELevelTick TickType, float DeltaSeco
     // After this frame's client commands, before actors and physics tick:
     // the server traffic plans and drives on the frame about to be simulated.
     // The player goes first, so it takes its spawn point before the traffic.
+    // Timed, for the frame breakdown in the log (and Unreal Insights).
+    const double T0 = FPlatformTime::Seconds();
     if (ServerPlayer)
     {
+      TRACE_CPUPROFILER_EVENT_SCOPE_STR("CarlaServer.Player");
       ServerPlayer->Tick(DeltaSeconds);
     }
+    const double T1 = FPlatformTime::Seconds();
     if (ServerTraffic)
     {
+      TRACE_CPUPROFILER_EVENT_SCOPE_STR("CarlaServer.Traffic");
       ServerTraffic->Tick(DeltaSeconds);
     }
+    const double T2 = FPlatformTime::Seconds();
     if (ServerWalkers)
     {
+      TRACE_CPUPROFILER_EVENT_SCOPE_STR("CarlaServer.Walkers");
       ServerWalkers->Tick(DeltaSeconds);
     }
+    const double T3 = FPlatformTime::Seconds();
+    LogServerFrameBreakdown(T1 - T0, T2 - T1, T3 - T2);
   }
 
   // update frame counter

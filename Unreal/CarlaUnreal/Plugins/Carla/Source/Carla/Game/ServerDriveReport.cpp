@@ -298,14 +298,10 @@ FServerDriveReport::FServerDriveReport(UCarlaEpisode &InEpisode, ACarlaWheeledVe
     Vehicle(&InVehicle),
     StartWall(FDateTime::Now())
 {
-  const FString Directory = GetDirectory();
-  IFileManager::Get().MakeDirectory(*Directory, true);
-  const FString Stem = FPaths::Combine(Directory, TEXT("drive_") + StartWall.ToString(TEXT("%Y-%m-%d_%H-%M-%S")));
-  SummaryPath = Stem + TEXT("_summary.csv");
-  EverythingPath = Stem + TEXT("_everything.csv");
-
+  // No files until a mission starts (BeginRecording).
   StartTime = GameTime();
   LastSample = StartTime;
+  VehicleDescription = DescribeBlueprint(BlueprintId);
 
   // The CARLA vehicle blueprints already raise hit events (the collision
   // sensor relies on them); make sure of it for this one.
@@ -316,14 +312,71 @@ FServerDriveReport::FServerDriveReport(UCarlaEpisode &InEpisode, ACarlaWheeledVe
   Listener.Reset(NewObject<UServerDriveHitListener>());
   Listener->Report = this;
   InVehicle.OnActorHit.AddDynamic(Listener.Get(), &UServerDriveHitListener::OnHit);
+}
 
-  FEvent Spawned = MakeEvent(TEXT("Vehicle spawned"), false);
-  Spawned.Details = DescribeBlueprint(BlueprintId);
-  Spawned.SpeedKmh = -1.0f;
-  Spawned.SpeedLimitKmh = -1.0f;
-  Add(Spawned);
+void FServerDriveReport::BeginRecording()
+{
+  if (bRecording)
+  {
+    EndRecording(TEXT("Mission restarted before its end"));
+  }
+  // A fresh run: its own files, clock and distance.
+  StartWall = FDateTime::Now();
+  const FString Directory = GetDirectory();
+  IFileManager::Get().MakeDirectory(*Directory, true);
+  // The same names as always: drive_<date>_<time>_summary.csv and
+  // _everything.csv (the mission is in the summary).
+  const FString Stem = FPaths::Combine(Directory, TEXT("drive_") + StartWall.ToString(TEXT("%Y-%m-%d_%H-%M-%S")));
+  SummaryPath = Stem + TEXT("_summary.csv");
+  EverythingPath = Stem + TEXT("_everything.csv");
+  StartTime = GameTime();
+  LastSample = StartTime;
+  DistanceMeters = 0.0;
+  Events.Reset();
+  ViolationCount = 0;
+  SummaryValues.Reset();
+  for (auto &Pair : AidModes)
+  {
+    Pair.Value.bMixed = false; // the aids in use from now on
+  }
+  bSpeeding = false;
+  bRecording = true;
+
+  FEvent Started = MakeEvent(TEXT("Vehicle"), false);
+  Started.Details = VehicleDescription;
+  Started.SpeedKmh = -1.0f;
+  Started.SpeedLimitKmh = -1.0f;
+  Add(Started);
+  // The aids in use as the run starts (set when the car spawned).
+  for (const auto &Pair : AidModes)
+  {
+    FEvent Aid = MakeEvent(*Pair.Key, false);
+    Aid.Details = Pair.Value.Mode;
+    Add(Aid);
+  }
+  bDirty = true;
   Write();
-  UE_LOG(LogCarlaDriveReport, Log, TEXT("Drive report: writing %s and %s"), *SummaryPath, *EverythingPath);
+  UE_LOG(LogCarlaDriveReport, Log, TEXT("Drive report: recording %s and %s"), *SummaryPath, *EverythingPath);
+}
+
+void FServerDriveReport::EndRecording(const FString &Reason)
+{
+  if (!bRecording)
+  {
+    return;
+  }
+  if (!Reason.IsEmpty())
+  {
+    AddInfo(*Reason, FString(), nullptr);
+  }
+  // The open contact and speeding stretch go in before the files close.
+  CloseContacts(true);
+  TrackSpeeding(true);
+  bDirty = true;
+  Write();
+  UE_LOG(LogCarlaDriveReport, Log, TEXT("Drive report: %d events, %d violations, %.2f km -> %s"),
+      Events.Num(), ViolationCount, DistanceMeters / 1000.0, *SummaryPath);
+  bRecording = false;
 }
 
 FServerDriveReport::~FServerDriveReport()
@@ -333,11 +386,9 @@ FServerDriveReport::~FServerDriveReport()
     Vehicle->OnActorHit.RemoveDynamic(Listener.Get(), &UServerDriveHitListener::OnHit);
   }
   Listener->Report = nullptr;
-  CloseContacts(true);
-  TrackSpeeding(true);
-  Write();
-  UE_LOG(LogCarlaDriveReport, Log, TEXT("Drive report: %d events, %d violations, %.2f km -> %s"),
-      Events.Num(), ViolationCount, DistanceMeters / 1000.0, *SummaryPath);
+  // The car gone (a respawn, or the game closing) mid-mission: the run's
+  // files close with what was recorded.
+  EndRecording(TEXT("Drive ended before the mission's end (the car respawned or the game closed)"));
 }
 
 double FServerDriveReport::GameTime() const
@@ -432,6 +483,12 @@ FServerDriveReport::FEvent FServerDriveReport::MakeEvent(const TCHAR *Name, bool
 
 void FServerDriveReport::Add(FEvent Event)
 {
+  if (!bRecording)
+  {
+    // No mission under way: nothing is recorded.
+    UE_LOG(LogCarlaDriveReport, Verbose, TEXT("Drive report: %s (not recording)"), *Event.Name);
+    return;
+  }
   if (Event.bViolation)
   {
     if (!bScoring)
@@ -462,8 +519,13 @@ void FServerDriveReport::Tick()
   const double Now = GameTime();
   const double Delta = FMath::Max(Now - LastSample, 0.0);
   LastSample = Now;
-  DistanceMeters += SpeedKmh() / 3.6 * Delta;
+  if (bRecording)
+  {
+    DistanceMeters += SpeedKmh() / 3.6 * Delta;
+  }
 
+  // Tracked even between missions (the rumble strip and the HUD's limit
+  // need it); the events go nowhere then.
   CloseContacts(false);
   UpdateJudgedLimit(Now);
   TrackSpeeding(false);
@@ -471,7 +533,7 @@ void FServerDriveReport::Tick()
   TrackTrafficLight();
 
   const double Wall = FPlatformTime::Seconds();
-  if (Wall - LastWrite >= WriteIntervalSeconds)
+  if (bRecording && Wall - LastWrite >= WriteIntervalSeconds)
   {
     bDirty = true; // the duration and distance change even without events
     Write();
@@ -871,7 +933,7 @@ FString FServerDriveReport::DescribeActor(const AActor &Actor) const
 void FServerDriveReport::Write()
 {
   LastWrite = FPlatformTime::Seconds();
-  if (!bDirty)
+  if (!bRecording || SummaryPath.IsEmpty() || !bDirty)
   {
     return;
   }
